@@ -4,6 +4,15 @@
 
 - **포트폴리오 백테스트 추가** (`quant/portfolio.py`, `python run.py portfolio`): 종가 패널 × 여러 전략을 균등/역변동성/리스크 패리티 배분과 일/주/월 리밸런싱으로 합쳐 엔진(비용 반영)에서 실행. high/low가 필요한 전략(donchian)은 종가 채널 변형으로 실행되며 경고/리포트에 표시.
 
+### 추가
+- **실행 이력 저장 (`quant/tracking.py`)**: `backtest` / `optimize` / `walkforward` 실행마다
+  전략·파라미터·데이터 소스·종목·구간·비용 가정(수수료/슬리피지/보유비용)·주요 지표·리포트 경로를
+  `results.db`(SQLite, 저장소 루트, `.gitignore` 대상)에 한 행씩 기록. 경로는 `QUANT_RESULTS_DB` 환경변수로 바꿀 수 있다.
+  - optimize는 선택된 파라미터의 **인샘플** 지표, walkforward는 **OOS** 지표가 저장된다 (`command` 컬럼으로 구분).
+- **`python run.py history --top N --sort KEY`**: 저장된 이력을 KEY 내림차순으로 상위 N건 출력
+  (KEY: total_return, cagr, annual_vol, sharpe, sortino, max_drawdown, calmar, exposure, n_trades, created_at).
+- 테스트: `tests/test_tracking.py` (임시 DB 사용).
+
 ## 0.2.0 — 0단계: 엔진 검증 & 인터페이스 고정 (2026-11-28)
 
 ### 엔진 검증 결과 (실제 데이터)

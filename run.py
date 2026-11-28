@@ -21,7 +21,7 @@ import pandas as pd
 
 from quant import data as qd
 from quant.engine import BacktestConfig, buy_and_hold, infer_periods_per_year
-from quant.metrics import compare_table, format_table
+from quant.metrics import compare_table, format_table, result_metrics
 from quant.portfolio import (
     ALLOCATIONS,
     REBALANCES,
@@ -40,6 +40,7 @@ from quant.research import (
     walk_forward,
 )
 from quant.strategies import REGISTRY, get_strategy, list_strategies
+from quant.tracking import SORT_KEYS, RunRecord, history, record_run
 
 DEFAULT_XSEC_UNIVERSE = ["XLK", "XLF", "XLE", "XLV", "XLI", "XLY", "XLP", "XLU", "XLB"]
 DEFAULT_CRYPTO_UNIVERSE = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT"]
@@ -186,6 +187,34 @@ def print_metrics(strat, bench, label: str) -> None:
     print(format_table(compare_table(strat, bench, (label, "Buy & Hold"))).to_string())
 
 
+def source_label(args: argparse.Namespace) -> str:
+    return args.source + (f"-{args.binance_market}" if args.source == "binance" else "")
+
+
+def track_run(args: argparse.Namespace, command: str, data: pd.DataFrame, label: str, cfg: BacktestConfig,
+              metrics: dict, report_path: Path, params: dict, grid: dict | None = None) -> int:
+    """실행 이력을 results.db에 저장하고 행 id를 반환한다 (리포트 생성 후 호출)."""
+    run_id = record_run(RunRecord(
+        command=command,
+        strategy=args.strategy,
+        params=params,
+        grid=grid,
+        source=source_label(args),
+        symbol=label,
+        metrics=metrics,
+        interval=args.interval if args.source in ("binance", "yfinance", "synthetic") else None,
+        start_date=data.index[0].strftime("%Y-%m-%d"),
+        end_date=data.index[-1].strftime("%Y-%m-%d"),
+        fee_bps=cfg.fee_bps,
+        slippage_bps=cfg.slippage_bps,
+        holding_cost_annual=cfg.holding_cost_annual,
+        holding_cost_side=cfg.holding_cost_side,
+        report_path=str(report_path),
+    ))
+    print(f"실행 이력 저장: results.db (id={run_id})")
+    return run_id
+
+
 # ---------------------------------------------------------------------------
 # 서브커맨드
 # ---------------------------------------------------------------------------
@@ -203,6 +232,7 @@ def cmd_backtest(args: argparse.Namespace) -> Path:
     path = build_report(f"Backtest · {label} · {strategy}", res, bench,
                         settings_dict(args, cfg, label, {"파라미터": strategy.params}),
                         args.out or default_out(args, label), args.strategy, fee_df=fee_df)
+    track_run(args, "backtest", data, label, cfg, result_metrics(res), path, strategy.params)
     print(f"\n리포트: {path}")
     return path
 
@@ -233,6 +263,7 @@ def cmd_optimize(args: argparse.Namespace) -> Path:
                                                          "선택 기준": args.metric, "선택 파라미터": strategy.params}),
                         args.out or default_out(args, label), args.strategy,
                         grid_df=gs, grid_keys=list(grid), grid_metric=args.metric, fee_df=fee_df, notes=[note])
+    track_run(args, "optimize", data, label, cfg, result_metrics(res), path, strategy.params, grid=grid)
     print(f"리포트: {path}")
     return path
 
@@ -262,6 +293,10 @@ def cmd_walkforward(args: argparse.Namespace) -> Path:
                                                          "선택 기준": args.metric}),
                         args.out or default_out(args, label), f"{args.strategy} (OOS)",
                         fee_df=fee_df, wf_windows=w, wf_metric=args.metric, notes=[note])
+    # 워크포워드 지표는 OOS 기준. 창별 선택 파라미터를 함께 남긴다.
+    selected = [{k: row[f"param_{k}"] for k in grid} for row in w.to_dict("records")]
+    track_run(args, "walkforward", data, label, cfg, result_metrics(wf.oos), path,
+              {"base": base, "windows": len(w), "selected_per_window": selected}, grid=grid)
     print(f"\n리포트: {path}")
     return path
 
@@ -354,6 +389,18 @@ def cmd_portfolio(args: argparse.Namespace) -> Path:
     return path
 
 
+def cmd_history(args: argparse.Namespace) -> None:
+    df = history(top=args.top, sort=args.sort)
+    if df.empty:
+        print("저장된 실행 이력이 없습니다 (results.db).")
+        return
+    cols = ["id", "created_at", "command", "strategy", "symbol", "interval", "start_date", "end_date",
+            "params_json", "fee_bps", "slippage_bps", "total_return", "cagr", "sharpe", "max_drawdown",
+            "n_trades", "report_path"]
+    print(f"\n실행 이력 상위 {len(df)}건 (정렬: {args.sort} 내림차순)")
+    print(df[cols].to_string(index=False, float_format=lambda v: f"{v:.4g}"))
+
+
 # ---------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
@@ -408,15 +455,20 @@ def build_parser() -> argparse.ArgumentParser:
     opt.add_argument("--top", type=int, default=10)
     wfp.add_argument("--train", type=float, default=730, help="학습 창 (일)")
     wfp.add_argument("--test", type=float, default=180, help="검증 창 (일)")
+    hp = sub.add_parser("history", help="저장된 실행 이력 조회 (results.db)")
+    hp.add_argument("--top", type=int, default=20, help="상위 N건")
+    hp.add_argument("--sort", default="sharpe", choices=SORT_KEYS, help="정렬 키 (내림차순)")
     return p
 
 
-def main(argv: list[str] | None = None) -> Path:
+def main(argv: list[str] | None = None) -> Path | None:
     try:  # Windows 콘솔(cp949)에서 출력 불가 문자로 죽지 않도록
         sys.stdout.reconfigure(errors="replace")
     except AttributeError:
         pass
     args = build_parser().parse_args(argv)
+    if args.command == "history":
+        return cmd_history(args)
     if args.command != "portfolio" and args.source == "binance" and args.binance_market == "spot":
         p = parse_params(args.param, args.strategy)
         if p.get("allow_short"):
