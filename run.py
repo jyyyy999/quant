@@ -516,6 +516,20 @@ def cmd_research(args: argparse.Namespace) -> Path:
     return run.matrix_path
 
 
+def cmd_research_report(args: argparse.Namespace) -> Path:
+    """매트릭스 run 결과 → 단일 HTML 리서치 리포트."""
+    from quant.research.matrix import DEFAULT_RESULTS_DIR
+    from quant.research.report import build_research_report
+
+    try:
+        path = build_research_report(args.run_id, args.cost2x_run_id, args.criteria,
+                                     results_dir=args.results_dir or DEFAULT_RESULTS_DIR, out_path=args.out)
+    except (FileNotFoundError, ValueError) as e:
+        raise SystemExit(f"리포트 오류: {e}") from e
+    print(f"리포트: {path}")
+    return path
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     g = common.add_argument_group("데이터")
@@ -581,6 +595,12 @@ def build_parser() -> argparse.ArgumentParser:
     rp = sub.add_parser("research", help="전략 × 종목 × 봉간격 매트릭스 워크포워드 (YAML 설정, 병렬)")
     rp.add_argument("--config", required=True, help="YAML 설정 경로, 예: research/configs/example.yaml")
     rp.add_argument("--workers", type=int, help="프로세스 수 (기본: 설정의 workers → CPU 수, 1이면 순차)")
+    rr = sub.add_parser("research-report", help="매트릭스 run 결과를 HTML 리서치 리포트로 정리")
+    rr.add_argument("--run-id", required=True, help="research/results/<run_id>")
+    rr.add_argument("--cost2x-run-id", help="같은 설정을 비용 2배로 돌린 run_id (비용 민감도 비교)")
+    rr.add_argument("--criteria", help="선정 기준 YAML, 예: research/criteria.yaml (생략 시 판정 생략)")
+    rr.add_argument("--results-dir", help="run 디렉터리들의 상위 경로 (기본: 저장소의 research/results)")
+    rr.add_argument("--out", help="리포트 경로 (기본: reports/research/<run_id>.html)")
     hp = sub.add_parser("history", help="저장된 실행 이력 조회 (results.db)")
     hp.add_argument("--top", type=int, default=20, help="상위 N건")
     hp.add_argument("--sort", default="sharpe", choices=SORT_KEYS, help="정렬 키 (내림차순)")
@@ -601,6 +621,8 @@ def main(argv: list[str] | None = None) -> Path | None:
         return cmd_history(args)
     if args.command == "research":
         return cmd_research(args)
+    if args.command == "research-report":
+        return cmd_research_report(args)
     if args.command != "portfolio" and args.source == "binance" and args.binance_market == "spot":
         p = parse_params(args.param, args.strategy)
         if p.get("allow_short"):
