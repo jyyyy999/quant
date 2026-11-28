@@ -1,0 +1,309 @@
+"""quant-lab CLI: backtest / optimize / walkforward (리서치 전용, 주문 기능 없음).
+
+예)
+  python run.py backtest --source binance --symbol BTCUSDT --interval 4h --strategy sma_cross --param fast=20 --param slow=100 --fee-bps 4
+  python run.py optimize --source yfinance --symbol SPY --strategy donchian --grid entry=20,55,100 --grid exit=10,20
+  python run.py walkforward --source binance --symbol SOLUSDT --strategy ts_momentum --train 730 --test 180
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from quant import data as qd
+from quant.engine import BacktestConfig, buy_and_hold, infer_periods_per_year
+from quant.metrics import compare_table, format_table
+from quant.report import REPORT_DIR, build_report
+from quant.research import (best_params, fee_sensitivity, grid_search, oos_fee_sensitivity,
+                            prices_of, run_strategy, walk_forward)
+from quant.strategies import REGISTRY, get_strategy, list_strategies
+
+DEFAULT_XSEC_UNIVERSE = ["XLK", "XLF", "XLE", "XLV", "XLI", "XLY", "XLP", "XLU", "XLB"]
+
+# 시장별 기본 비용 가정 (CLI 인자로 덮어쓰기 가능)
+#   fee/slippage: 편도 bps, holding: 연율, side: 보유비용 부과 방향
+COST_DEFAULTS = {
+    "binance-futures": dict(fee_bps=4.0, slippage_bps=1.0, holding_cost_annual=0.10, holding_cost_side="both"),
+    "binance-spot": dict(fee_bps=10.0, slippage_bps=1.0, holding_cost_annual=0.0, holding_cost_side="both"),
+    "stock": dict(fee_bps=1.0, slippage_bps=1.0, holding_cost_annual=0.01, holding_cost_side="short"),
+}
+
+
+# ---------------------------------------------------------------------------
+# 인자 파싱 유틸
+# ---------------------------------------------------------------------------
+def parse_value(s: str) -> Any:
+    low = s.strip().lower()
+    if low in ("true", "yes", "on"):
+        return True
+    if low in ("false", "no", "off"):
+        return False
+    for cast in (int, float):
+        try:
+            return cast(s)
+        except ValueError:
+            pass
+    return s
+
+
+def coerce(value: Any, default: Any) -> Any:
+    """전략 기본값 타입에 맞춘다 (int 파라미터에 20.0이 들어오는 것 방지)."""
+    if isinstance(default, bool):
+        return bool(value)
+    if isinstance(default, int) and isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(default, float) and isinstance(value, int) and not isinstance(value, bool):
+        return float(value)
+    return value
+
+
+def parse_params(items: list[str] | None, strategy: str) -> dict[str, Any]:
+    defaults = REGISTRY[strategy].default_params
+    out: dict[str, Any] = {}
+    for it in items or []:
+        if "=" not in it:
+            raise SystemExit(f"--param 형식 오류: {it} (예: fast=20)")
+        k, v = it.split("=", 1)
+        out[k.strip()] = coerce(parse_value(v), defaults.get(k.strip()))
+    return out
+
+
+def parse_grid(items: list[str] | None, strategy: str) -> dict[str, list]:
+    defaults = REGISTRY[strategy].default_params
+    out: dict[str, list] = {}
+    for it in items or []:
+        if "=" not in it:
+            raise SystemExit(f"--grid 형식 오류: {it} (예: entry=20,55,100)")
+        k, v = it.split("=", 1)
+        out[k.strip()] = [coerce(parse_value(x), defaults.get(k.strip())) for x in v.split(",") if x.strip()]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 데이터 & 설정
+# ---------------------------------------------------------------------------
+def market_of(args: argparse.Namespace) -> str:
+    if args.source == "binance":
+        return "crypto"
+    if args.source == "yfinance":
+        return "stock"
+    return args.asset_class
+
+
+def load_data(args: argparse.Namespace, multi: bool) -> tuple[pd.DataFrame, str]:
+    """(데이터, 라벨) 반환. multi=True면 종가 패널."""
+    market = market_of(args)
+    use_cache = not args.no_cache
+    if multi:
+        if market != "stock":
+            raise SystemExit("크로스섹션 모멘텀은 주식 전용입니다 (--source yfinance 또는 --asset-class stock)")
+        symbols = [s.strip().upper() for s in (args.symbols or ",".join(DEFAULT_XSEC_UNIVERSE)).split(",")]
+        if args.source == "yfinance":
+            frames = {s: qd.load_yfinance(s, args.interval, args.start, args.end, use_cache, args.refresh)
+                      for s in symbols}
+        elif args.source == "synthetic":
+            frames = qd.generate_synthetic_universe(symbols, n_bars=args.bars, seed=args.seed, market="stock")
+        else:
+            raise SystemExit("다종목 전략은 yfinance 또는 synthetic 소스만 지원")
+        data = qd.closes_panel(frames)
+        label = f"{len(symbols)} tickers"
+    else:
+        if args.source == "binance":
+            data = qd.load_binance(args.symbol, args.interval, args.binance_market, args.start, args.end,
+                                   use_cache, args.refresh)
+        elif args.source == "yfinance":
+            data = qd.load_yfinance(args.symbol, args.interval, args.start, args.end, use_cache, args.refresh)
+        elif args.source == "csv":
+            if not args.csv_path:
+                raise SystemExit("--source csv에는 --csv-path가 필요합니다")
+            data = qd.load_csv(args.csv_path, market, args.start, args.end)
+        else:
+            data = qd.generate_synthetic(n_bars=args.bars, interval=args.interval, market=market, seed=args.seed)
+        label = args.symbol if args.source != "synthetic" else f"SYNTH(seed={args.seed})"
+    interval = args.interval if args.source in ("binance", "yfinance", "synthetic") else None
+    data.attrs["market"] = market
+    data.attrs["periods_per_year"] = infer_periods_per_year(data.index, market, interval)
+    if len(data) < 50:
+        raise SystemExit(f"데이터가 너무 적습니다 ({len(data)} bars)")
+    return data, label
+
+
+def make_config(args: argparse.Namespace, data: pd.DataFrame) -> BacktestConfig:
+    market = data.attrs["market"]
+    key = "stock" if market == "stock" else f"binance-{args.binance_market}"
+    d = dict(COST_DEFAULTS[key])
+    for arg, field in (("fee_bps", "fee_bps"), ("slippage_bps", "slippage_bps"),
+                       ("holding_cost", "holding_cost_annual"), ("holding_side", "holding_cost_side")):
+        if getattr(args, arg) is not None:
+            d[field] = getattr(args, arg)
+    return BacktestConfig(**d, max_leverage=args.leverage, market=market,
+                          periods_per_year=data.attrs["periods_per_year"])
+
+
+def settings_dict(args: argparse.Namespace, cfg: BacktestConfig, label: str, extra: dict | None = None) -> dict:
+    src = args.source + (f" ({args.binance_market})" if args.source == "binance" else "")
+    out = {
+        "데이터": f"{src} · {label} · {args.interval}",
+        "전략": args.strategy,
+        "수수료/슬리피지 (편도)": f"{cfg.fee_bps:g} bps / {cfg.slippage_bps:g} bps",
+        "보유비용": f"연 {cfg.holding_cost_annual * 100:g}% ({cfg.holding_cost_side})",
+        "체결 규칙": "바 t 종가 신호 → 바 t 종가 체결, 바 t+1 수익부터 반영 (shift 1)",
+    }
+    out.update(extra or {})
+    return out
+
+
+def default_out(args: argparse.Namespace, label: str) -> Path:
+    sym = label.replace(" ", "").replace("(", "_").replace(")", "").replace("=", "")
+    return REPORT_DIR / f"{args.command}_{args.source}_{sym}_{args.interval}_{args.strategy}.html"
+
+
+def print_metrics(strat, bench, label: str) -> None:
+    print(format_table(compare_table(strat, bench, (label, "Buy & Hold"))).to_string())
+
+
+# ---------------------------------------------------------------------------
+# 서브커맨드
+# ---------------------------------------------------------------------------
+def cmd_backtest(args: argparse.Namespace) -> Path:
+    strat_cls = REGISTRY[args.strategy]
+    data, label = load_data(args, strat_cls.multi_asset)
+    cfg = make_config(args, data)
+    params = parse_params(args.param, args.strategy)
+    strategy = get_strategy(args.strategy, **params)
+    res = run_strategy(data, strategy, cfg)
+    bench = buy_and_hold(prices_of(data), cfg)
+    fee_df = fee_sensitivity(data, strategy, cfg)
+    print(f"\n[{label}] {strategy}")
+    print_metrics(res, bench, args.strategy)
+    path = build_report(f"Backtest · {label} · {strategy}", res, bench,
+                        settings_dict(args, cfg, label, {"파라미터": strategy.params}),
+                        args.out or default_out(args, label), args.strategy, fee_df=fee_df)
+    print(f"\n리포트: {path}")
+    return path
+
+
+def cmd_optimize(args: argparse.Namespace) -> Path:
+    strat_cls = REGISTRY[args.strategy]
+    data, label = load_data(args, strat_cls.multi_asset)
+    cfg = make_config(args, data)
+    grid = parse_grid(args.grid, args.strategy) or dict(strat_cls.default_grid)
+    base = parse_params(args.param, args.strategy)
+    constraint = args.constraint if args.constraint is not None else strat_cls.default_constraint
+    gs = grid_search(data, args.strategy, grid, cfg, constraint, base, sort_by=args.metric)
+    chosen = best_params(gs, list(grid), args.metric)
+    strategy = get_strategy(args.strategy, **{**base, **chosen})
+    res = run_strategy(data, strategy, cfg)
+    bench = buy_and_hold(prices_of(data), cfg)
+    fee_df = fee_sensitivity(data, strategy, cfg)
+    cols = list(grid) + ["total_return", "cagr", "sharpe", "max_drawdown", "n_trades"]
+    print(f"\n[{label}] 그리드 {len(gs)}개 조합 (제약: {constraint or '없음'}), 상위 {args.top}:")
+    print(gs[cols].head(args.top).to_string(index=False, float_format=lambda v: f"{v:.3f}"))
+    print(f"\n최적(인샘플 {args.metric}): {chosen}")
+    print_metrics(res, bench, args.strategy)
+    note = ("주의: 전체 표본에서 고른 '최적' 파라미터의 인샘플 결과입니다. 선택 편향 때문에 실제 기대 성과보다 "
+            "낙관적입니다. 워크포워드(walkforward)로 검증하세요.")
+    print("\n" + note)
+    path = build_report(f"Optimize · {label} · {args.strategy}", res, bench,
+                        settings_dict(args, cfg, label, {"그리드": grid, "제약": constraint or "없음",
+                                                         "선택 기준": args.metric, "선택 파라미터": strategy.params}),
+                        args.out or default_out(args, label), args.strategy,
+                        grid_df=gs, grid_keys=list(grid), grid_metric=args.metric, fee_df=fee_df, notes=[note])
+    print(f"리포트: {path}")
+    return path
+
+
+def cmd_walkforward(args: argparse.Namespace) -> Path:
+    strat_cls = REGISTRY[args.strategy]
+    data, label = load_data(args, strat_cls.multi_asset)
+    cfg = make_config(args, data)
+    grid = parse_grid(args.grid, args.strategy) or dict(strat_cls.default_grid)
+    base = parse_params(args.param, args.strategy)
+    constraint = args.constraint if args.constraint is not None else strat_cls.default_constraint
+    wf = walk_forward(data, args.strategy, grid, cfg, args.train, args.test, constraint, base, args.metric)
+    fee_df = oos_fee_sensitivity(wf, cfg)
+    w = wf.windows
+    print(f"\n[{label}] 워크포워드 {len(w)}개 창 (train {args.train}일 / test {args.test}일)")
+    show = w.copy()
+    for c in ("train_start", "train_end", "test_end"):
+        show[c] = pd.to_datetime(show[c]).dt.strftime("%Y-%m-%d")
+    print(show.to_string(index=False, float_format=lambda v: f"{v:.3f}"))
+    print(f"\n이어붙인 OOS 결과 ({wf.oos.returns.index[0]:%Y-%m-%d} ~ {wf.oos.returns.index[-1]:%Y-%m-%d}):")
+    print_metrics(wf.oos, wf.benchmark, f"{args.strategy} (OOS)")
+    note = ("OOS 구간 성과만 표시합니다. 각 창의 파라미터는 직전 학습 구간에서만 선택되었습니다. "
+            "그래도 전략/그리드 자체를 이 데이터를 보고 골랐다면 여전히 선택 편향이 남습니다.")
+    path = build_report(f"Walk-forward · {label} · {args.strategy}", wf.oos, wf.benchmark,
+                        settings_dict(args, cfg, label, {"그리드": grid, "제약": constraint or "없음",
+                                                         "학습/검증 창": f"{args.train}일 / {args.test}일 (롤링)",
+                                                         "선택 기준": args.metric}),
+                        args.out or default_out(args, label), f"{args.strategy} (OOS)",
+                        fee_df=fee_df, wf_windows=w, wf_metric=args.metric, notes=[note])
+    print(f"\n리포트: {path}")
+    return path
+
+
+# ---------------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    g = common.add_argument_group("데이터")
+    g.add_argument("--source", choices=["binance", "yfinance", "csv", "synthetic"], default="synthetic")
+    g.add_argument("--symbol", default="BTCUSDT")
+    g.add_argument("--symbols", help="다종목 전략용 콤마 구분 티커 (기본: 미국 섹터 ETF 9종)")
+    g.add_argument("--interval", default="1d", help="1h, 4h, 1d, 1w ...")
+    g.add_argument("--binance-market", choices=["futures", "spot"], default="futures")
+    g.add_argument("--asset-class", choices=["crypto", "stock"], default="crypto",
+                   help="csv/synthetic 소스의 시장 구분 (연율화·비용 기본값에 사용)")
+    g.add_argument("--csv-path")
+    g.add_argument("--start", help="YYYY-MM-DD (UTC)")
+    g.add_argument("--end", help="YYYY-MM-DD (UTC, 미포함)")
+    g.add_argument("--refresh", action="store_true", help="캐시 무시하고 다시 다운로드")
+    g.add_argument("--no-cache", action="store_true")
+    g.add_argument("--bars", type=int, default=2500, help="synthetic 바 개수")
+    g.add_argument("--seed", type=int, default=42, help="synthetic 시드")
+    s = common.add_argument_group("전략/비용")
+    s.add_argument("--strategy", required=True, choices=list_strategies())
+    s.add_argument("--param", action="append", help="전략 파라미터 key=value (반복 가능)")
+    s.add_argument("--fee-bps", type=float)
+    s.add_argument("--slippage-bps", type=float)
+    s.add_argument("--holding-cost", type=float, help="연율 보유비용 (펀딩/대차), 예: 0.1")
+    s.add_argument("--holding-side", choices=["both", "long", "short"])
+    s.add_argument("--leverage", type=float, default=1.0,
+                   help="|포지션| 상한. max_leverage 파라미터가 있는 전략은 그 값을 우선 사용")
+    s.add_argument("--out", help="리포트 경로 (기본: reports/...)")
+
+    p = argparse.ArgumentParser(description="quant-lab 백테스트/리서치 CLI")
+    sub = p.add_subparsers(dest="command", required=True)
+    sub.add_parser("backtest", parents=[common], help="단일 파라미터 백테스트")
+    opt = sub.add_parser("optimize", parents=[common], help="그리드 서치 (인샘플)")
+    wfp = sub.add_parser("walkforward", parents=[common], help="워크포워드 검증")
+    for sp in (opt, wfp):
+        sp.add_argument("--grid", action="append", help="key=v1,v2,... (반복 가능). 생략 시 전략 기본 그리드")
+        sp.add_argument("--constraint", help="파라미터 제약식, 예: 'fast < slow' (생략 시 전략 기본값)")
+        sp.add_argument("--metric", default="sharpe", help="선택 기준 지표 (sharpe, cagr, calmar ...)")
+    opt.add_argument("--top", type=int, default=10)
+    wfp.add_argument("--train", type=float, default=730, help="학습 창 (일)")
+    wfp.add_argument("--test", type=float, default=180, help="검증 창 (일)")
+    return p
+
+
+def main(argv: list[str] | None = None) -> Path:
+    try:  # Windows 콘솔(cp949)에서 출력 불가 문자로 죽지 않도록
+        sys.stdout.reconfigure(errors="replace")
+    except AttributeError:
+        pass
+    args = build_parser().parse_args(argv)
+    if args.source == "binance" and args.binance_market == "spot":
+        p = parse_params(args.param, args.strategy)
+        if p.get("allow_short"):
+            print("[경고] 현물(spot)은 공매도가 불가능합니다. 숏 포지션은 비현실적 가정입니다.")
+    handler = {"backtest": cmd_backtest, "optimize": cmd_optimize, "walkforward": cmd_walkforward}
+    return handler[args.command](args)
+
+
+if __name__ == "__main__":
+    main()

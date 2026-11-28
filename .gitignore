@@ -1,0 +1,12 @@
+# 가상환경 / 캐시
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 다운로드한 데이터 캐시 (커밋하지 않음)
+data/*
+!data/.gitkeep
+
+# 로컬 설정
+.claude/settings.local.json
