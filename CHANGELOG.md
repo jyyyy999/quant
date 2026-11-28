@@ -5,6 +5,28 @@
 - `quant.research.robustness`에 DSR, CSCV 기반 PBO, Sharpe 신뢰구간, 거래 순서 셔플, 국면별 성과 지표를 추가했다.
   `quant.research`를 패키지로 전환했으며 기존 리서치 함수는 같은 경로에서 import할 수 있다.
 
+### 엔진: 펀딩비 시계열 반영 (공개 API 변경 — 리뷰 필수)
+- **`run_backtest(prices, target, config=None, funding=None)`**: `funding: pd.Series | None` 인자 추가.
+  `data.load_binance_funding(...)["funding_rate"]` 형식(정산 시각 인덱스, 값 = 정산당 펀딩비)을 받는다.
+  - 각 정산 시각에 보유 중인 `position × funding_rate`를 부과한다. **롱은 양의 펀딩비를 지불, 숏은 수취** (음의 펀딩비는 반대).
+  - 봉 간격(1d/4h/1h …)과 무관하게 한 바의 수익률 구간 `(close[t-1], close[t]]` 안의 정산 시각들을 합산한다.
+    **경계**: 바 종가와 같은 시각의 정산은 그 바에서 청산되는 포지션이 내고, 같은 종가에 진입한 포지션은 내지 않는다.
+  - 결과는 `BacktestResult.holding_costs`에 합산된다 (필드 변경 없음; 숏이 펀딩을 받으면 음수). 고정 연율 보유비용과 함께 주면 둘 다 부과된다.
+  - 룩어헤드 없음: 바 t의 펀딩 비용은 `position[t]`(= `target[t-1]`)와 바 t 구간의 정산만 사용하고, 펀딩비는 신호에 쓰이지 않는다.
+  - **`funding=None`이면 기존 결과와 완전히 동일** (기존 테스트 전부 변경 없이 통과). 단일 종목 전용 (다종목 패널은 `ValueError`).
+  - 펀딩 데이터가 보유 구간을 덮지 않으면 `UserWarning` (해당 바는 펀딩 0으로 계산됨).
+  - 단순화: 부과액은 자본 대비 포지션 비중 × 펀딩비 (정산 시점 마크가격 기준 명목가치 변동은 무시).
+- **`extract_trades(..., funding_rate=None)`**: 선택 인자 추가. 트레이드 수익률(승률·평균 트레이드 수익 등)에도 펀딩비가 반영된다.
+- `research.run_strategy` / `grid_search` / `fee_sensitivity` / `walk_forward`에 선택 인자 `funding` 추가, `WalkForwardResult.funding`(기본 None) 추가
+  (OOS 비용 민감도 재평가에 사용). 기존 호출은 영향 없음.
+- **CLI `--funding auto`** (`backtest` / `optimize` / `walkforward`): Binance 선물이면 데이터 구간의 펀딩비를 자동 로드해 반영한다.
+  - 실제 펀딩비를 쓰므로 선물 기본 보유비용(연 10%, 펀딩 근사)은 **이중 계상 방지를 위해 0**이 된다. `--holding-cost`를 명시하면 추가로 부과된다.
+  - 선물이 아닌 소스(현물/주식/csv/synthetic)에서는 경고 후 펀딩비 없이 실행한다. `ml` / `portfolio`에는 옵션이 없다.
+  - 리포트 설정 표에 펀딩 가정을 표시하고, 실행 이력(`results.db`)의 `source`에 `+funding`을 붙인다 (예: `binance-futures+funding`).
+  - 비교 기준 Buy & Hold는 기존대로 비용(펀딩 포함) 없음.
+- `tests/test_engine_funding.py` 추가 (손계산 합계, 롱/숏 부호, 정산 시각 경계, 봉 간격 무관성, 룩어헤드, `funding=None` 동일성, CLI).
+  `tests/test_public_api.py`는 `run_backtest` / `extract_trades` 새 인자를 반영해 갱신.
+
 ## 0.4.0 — 1단계: 전략·데이터·포트폴리오·ML 확장 (2026-11-28)
 
 (버전 0.3.0은 별도로 배포하지 않았고, 0.2.0 이후의 1단계 작업 전체가 0.4.0에 포함된다.)

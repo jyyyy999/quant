@@ -12,13 +12,14 @@ from quant.strategies import base
 
 SIGNATURES = {
     engine.run_backtest: "(prices: 'pd.Series | pd.DataFrame', target: 'pd.Series | pd.DataFrame', "
-                         "config: 'BacktestConfig | None' = None) -> 'BacktestResult'",
+                         "config: 'BacktestConfig | None' = None, funding: 'pd.Series | None' = None) "
+                         "-> 'BacktestResult'",
     engine.buy_and_hold: "(prices: 'pd.Series | pd.DataFrame', config: 'BacktestConfig | None' = None) "
                          "-> 'BacktestResult'",
     engine.infer_periods_per_year: "(index: 'pd.DatetimeIndex', market: 'str' = 'crypto', "
                                    "interval: 'str | None' = None) -> 'float'",
     engine.extract_trades: "(pos: 'pd.DataFrame', asset_ret: 'pd.DataFrame', cfg: 'BacktestConfig', "
-                           "ppy: 'float') -> 'pd.DataFrame'",
+                           "ppy: 'float', funding_rate: 'pd.Series | None' = None) -> 'pd.DataFrame'",
     metrics.compute_metrics: "(returns: 'pd.Series', periods_per_year: 'float', "
                              "positions: 'pd.DataFrame | pd.Series | None' = None, "
                              "trades: 'pd.DataFrame | None' = None) -> 'dict[str, float]'",

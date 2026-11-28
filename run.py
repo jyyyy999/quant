@@ -3,6 +3,7 @@
 예)
   python run.py backtest --source binance --symbol BTCUSDT --interval 4h --strategy sma_cross
       --param fast=20 --param slow=100 --fee-bps 4
+  python run.py backtest --source binance --symbol BTCUSDT --interval 4h --strategy sma_cross --funding auto
   python run.py optimize --source yfinance --symbol SPY --strategy donchian --grid entry=20,55,100 --grid exit=10,20
   python run.py walkforward --source binance --symbol SOLUSDT --strategy ts_momentum --train 730 --test 180
   python run.py portfolio --source yfinance --symbols SPY,QQQ,GLD --strategies sma_cross,ts_momentum
@@ -154,10 +155,41 @@ def load_data(args: argparse.Namespace, multi: bool) -> tuple[pd.DataFrame, str]
     return data, label
 
 
-def make_config(args: argparse.Namespace, data: pd.DataFrame) -> BacktestConfig:
+def load_funding(args: argparse.Namespace, data: pd.DataFrame) -> pd.Series | None:
+    """--funding auto: Binance 선물이면 데이터 구간의 실제 펀딩비(정산 시각 시계열)를 로드한다.
+
+    선물이 아니면(현물/주식/csv/synthetic) 펀딩비가 없으므로 경고 후 None (기존 동작).
+    """
+    if getattr(args, "funding", "off") != "auto":
+        return None
+    if args.source != "binance" or args.binance_market != "futures":
+        print("[경고] --funding auto는 Binance 선물(--source binance --binance-market futures)에서만 동작합니다. "
+              "펀딩비 없이 실행합니다.")
+        return None
+    step = qd.interval_to_timedelta(args.interval)
+    # 마지막 바 종가 시각의 정산까지 포함하도록 end를 1ms 늘린다 (end는 미포함)
+    end = data.index[-1] + step + pd.Timedelta(milliseconds=1)
+    try:
+        df = qd.load_binance_funding(args.symbol, data.index[0], end, not args.no_cache, args.refresh)
+    except RuntimeError as e:
+        raise SystemExit(f"펀딩비 로드 실패: {e}") from e
+    if df.empty:
+        raise SystemExit("데이터 구간에 해당하는 펀딩비가 없습니다")
+    print(f"[funding] {args.symbol} 펀딩비 {len(df)}건 로드 ({df.index[0]:%Y-%m-%d %H:%M} ~ "
+          f"{df.index[-1]:%Y-%m-%d %H:%M} UTC)")
+    return df["funding_rate"]
+
+
+def make_config(args: argparse.Namespace, data: pd.DataFrame,
+                funding: pd.Series | None = None) -> BacktestConfig:
     market = data.attrs["market"]
     key = "stock" if market == "stock" else f"binance-{args.binance_market}"
     d = dict(COST_DEFAULTS[key])
+    if funding is not None and args.holding_cost is None:
+        # 실제 펀딩비를 쓰므로 '평균 펀딩 근사' 고정 연율 보유비용 기본값은 이중 계상을 막기 위해 끈다
+        d["holding_cost_annual"] = 0.0
+        print("[funding] 실제 펀딩비를 반영하므로 고정 연율 보유비용 기본값은 0으로 둡니다 "
+              "(--holding-cost로 명시하면 추가 부과).")
     for arg, field in (("fee_bps", "fee_bps"), ("slippage_bps", "slippage_bps"),
                        ("holding_cost", "holding_cost_annual"), ("holding_side", "holding_cost_side")):
         if getattr(args, arg) is not None:
@@ -166,15 +198,19 @@ def make_config(args: argparse.Namespace, data: pd.DataFrame) -> BacktestConfig:
                           periods_per_year=data.attrs["periods_per_year"])
 
 
-def settings_dict(args: argparse.Namespace, cfg: BacktestConfig, label: str, extra: dict | None = None) -> dict:
+def settings_dict(args: argparse.Namespace, cfg: BacktestConfig, label: str, extra: dict | None = None,
+                  funding: pd.Series | None = None) -> dict:
     src = args.source + (f" ({args.binance_market})" if args.source == "binance" else "")
     out = {
         "데이터": f"{src} · {label} · {args.interval}",
         "전략": args.strategy,
         "수수료/슬리피지 (편도)": f"{cfg.fee_bps:g} bps / {cfg.slippage_bps:g} bps",
         "보유비용": f"연 {cfg.holding_cost_annual * 100:g}% ({cfg.holding_cost_side})",
-        "체결 규칙": "바 t 종가 신호 → 바 t 종가 체결, 바 t+1 수익부터 반영 (shift 1)",
     }
+    if funding is not None:
+        out["펀딩비"] = (f"Binance 실제 펀딩비 {len(funding)}건 (롱 지불 / 숏 수취, 정산 시각 포지션 기준, "
+                      "바 안의 정산 합산)")
+    out["체결 규칙"] = "바 t 종가 신호 → 바 t 종가 체결, 바 t+1 수익부터 반영 (shift 1)"
     out.update(extra or {})
     return out
 
@@ -188,16 +224,20 @@ def print_metrics(strat, bench, label: str) -> None:
     print(format_table(compare_table(strat, bench, (label, "Buy & Hold"))).to_string())
 
 
-def source_label(args: argparse.Namespace) -> str:
-    return args.source + (f"-{args.binance_market}" if args.source == "binance" else "")
+def source_label(args: argparse.Namespace, funding: pd.Series | None = None) -> str:
+    # 실제 펀딩비를 반영한 실행은 results.db에서 구분되도록 '+funding'을 붙인다 (스키마 변경 없이)
+    return (args.source + (f"-{args.binance_market}" if args.source == "binance" else "")
+            + ("+funding" if funding is not None else ""))
 
 
 def track_run(args: argparse.Namespace, command: str, data: pd.DataFrame, label: str, cfg: BacktestConfig,
               metrics: dict, report_path: Path, params: dict, grid: dict | None = None,
-              period: tuple[pd.Timestamp, pd.Timestamp] | None = None) -> int:
+              period: tuple[pd.Timestamp, pd.Timestamp] | None = None,
+              funding: pd.Series | None = None) -> int:
     """실행 이력을 results.db에 저장하고 행 id를 반환한다 (리포트 생성 후 호출).
 
     period: 지표가 계산된 실제 구간 (생략 시 데이터 전체). walkforward는 OOS 구간을 넘긴다.
+    funding: 펀딩비를 반영했다면 그 시계열 (source에 '+funding' 표시).
     """
     start, end = period if period is not None else (data.index[0], data.index[-1])
     run_id = record_run(RunRecord(
@@ -205,7 +245,7 @@ def track_run(args: argparse.Namespace, command: str, data: pd.DataFrame, label:
         strategy=args.strategy,
         params=params,
         grid=grid,
-        source=source_label(args),
+        source=source_label(args, funding),
         symbol=label,
         metrics=metrics,
         interval=args.interval if args.source in ("binance", "yfinance", "synthetic") else None,
@@ -227,18 +267,19 @@ def track_run(args: argparse.Namespace, command: str, data: pd.DataFrame, label:
 def cmd_backtest(args: argparse.Namespace) -> Path:
     strat_cls = REGISTRY[args.strategy]
     data, label = load_data(args, strat_cls.multi_asset)
-    cfg = make_config(args, data)
+    funding = load_funding(args, data)
+    cfg = make_config(args, data, funding)
     params = parse_params(args.param, args.strategy)
     strategy = get_strategy(args.strategy, **params)
-    res = run_strategy(data, strategy, cfg)
+    res = run_strategy(data, strategy, cfg, funding=funding)
     bench = buy_and_hold(prices_of(data), cfg)
-    fee_df = fee_sensitivity(data, strategy, cfg)
+    fee_df = fee_sensitivity(data, strategy, cfg, funding=funding)
     print(f"\n[{label}] {strategy}")
     print_metrics(res, bench, args.strategy)
     path = build_report(f"Backtest · {label} · {strategy}", res, bench,
-                        settings_dict(args, cfg, label, {"파라미터": strategy.params}),
+                        settings_dict(args, cfg, label, {"파라미터": strategy.params}, funding),
                         args.out or default_out(args, label), args.strategy, fee_df=fee_df)
-    track_run(args, "backtest", data, label, cfg, result_metrics(res), path, strategy.params)
+    track_run(args, "backtest", data, label, cfg, result_metrics(res), path, strategy.params, funding=funding)
     print(f"\n리포트: {path}")
     return path
 
@@ -246,16 +287,17 @@ def cmd_backtest(args: argparse.Namespace) -> Path:
 def cmd_optimize(args: argparse.Namespace) -> Path:
     strat_cls = REGISTRY[args.strategy]
     data, label = load_data(args, strat_cls.multi_asset)
-    cfg = make_config(args, data)
+    funding = load_funding(args, data)
+    cfg = make_config(args, data, funding)
     grid = parse_grid(args.grid, args.strategy) or dict(strat_cls.param_grid)
     base = parse_params(args.param, args.strategy)
     constraint = args.constraint if args.constraint is not None else strat_cls.param_constraint
-    gs = grid_search(data, args.strategy, grid, cfg, constraint, base, sort_by=args.metric)
+    gs = grid_search(data, args.strategy, grid, cfg, constraint, base, sort_by=args.metric, funding=funding)
     chosen = best_params(gs, list(grid), args.metric)
     strategy = get_strategy(args.strategy, **{**base, **chosen})
-    res = run_strategy(data, strategy, cfg)
+    res = run_strategy(data, strategy, cfg, funding=funding)
     bench = buy_and_hold(prices_of(data), cfg)
-    fee_df = fee_sensitivity(data, strategy, cfg)
+    fee_df = fee_sensitivity(data, strategy, cfg, funding=funding)
     cols = list(grid) + ["total_return", "cagr", "sharpe", "max_drawdown", "n_trades"]
     print(f"\n[{label}] 그리드 {len(gs)}개 조합 (제약: {constraint or '없음'}), 상위 {args.top}:")
     print(gs[cols].head(args.top).to_string(index=False, float_format=lambda v: f"{v:.3f}"))
@@ -266,10 +308,12 @@ def cmd_optimize(args: argparse.Namespace) -> Path:
     print("\n" + note)
     path = build_report(f"Optimize · {label} · {args.strategy}", res, bench,
                         settings_dict(args, cfg, label, {"그리드": grid, "제약": constraint or "없음",
-                                                         "선택 기준": args.metric, "선택 파라미터": strategy.params}),
+                                                         "선택 기준": args.metric, "선택 파라미터": strategy.params},
+                                      funding),
                         args.out or default_out(args, label), args.strategy,
                         grid_df=gs, grid_keys=list(grid), grid_metric=args.metric, fee_df=fee_df, notes=[note])
-    track_run(args, "optimize", data, label, cfg, result_metrics(res), path, strategy.params, grid=grid)
+    track_run(args, "optimize", data, label, cfg, result_metrics(res), path, strategy.params, grid=grid,
+              funding=funding)
     print(f"리포트: {path}")
     return path
 
@@ -277,11 +321,13 @@ def cmd_optimize(args: argparse.Namespace) -> Path:
 def cmd_walkforward(args: argparse.Namespace) -> Path:
     strat_cls = REGISTRY[args.strategy]
     data, label = load_data(args, strat_cls.multi_asset)
-    cfg = make_config(args, data)
+    funding = load_funding(args, data)
+    cfg = make_config(args, data, funding)
     grid = parse_grid(args.grid, args.strategy) or dict(strat_cls.param_grid)
     base = parse_params(args.param, args.strategy)
     constraint = args.constraint if args.constraint is not None else strat_cls.param_constraint
-    wf = walk_forward(data, args.strategy, grid, cfg, args.train, args.test, constraint, base, args.metric)
+    wf = walk_forward(data, args.strategy, grid, cfg, args.train, args.test, constraint, base, args.metric,
+                      funding=funding)
     fee_df = oos_fee_sensitivity(wf, cfg)
     w = wf.windows
     print(f"\n[{label}] 워크포워드 {len(w)}개 창 (train {args.train}일 / test {args.test}일)")
@@ -296,14 +342,15 @@ def cmd_walkforward(args: argparse.Namespace) -> Path:
     path = build_report(f"Walk-forward · {label} · {args.strategy}", wf.oos, wf.benchmark,
                         settings_dict(args, cfg, label, {"그리드": grid, "제약": constraint or "없음",
                                                          "학습/검증 창": f"{args.train}일 / {args.test}일 (롤링)",
-                                                         "선택 기준": args.metric}),
+                                                         "선택 기준": args.metric}, funding),
                         args.out or default_out(args, label), f"{args.strategy} (OOS)",
                         fee_df=fee_df, wf_windows=w, wf_metric=args.metric, notes=[note])
     # 워크포워드 지표는 OOS 기준. 창별 선택 파라미터를 함께 남긴다.
     selected = [{k: row[f"param_{k}"] for k in grid} for row in w.to_dict("records")]
     oos_period = (wf.oos.returns.index[0], wf.oos.returns.index[-1])  # 지표가 계산된 실제 OOS 구간
     track_run(args, "walkforward", data, label, cfg, result_metrics(wf.oos), path,
-              {"base": base, "windows": len(w), "selected_per_window": selected}, grid=grid, period=oos_period)
+              {"base": base, "windows": len(w), "selected_per_window": selected}, grid=grid, period=oos_period,
+              funding=funding)
     print(f"\n리포트: {path}")
     return path
 
@@ -483,11 +530,19 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--strategy", required=True, choices=list_strategies())
     t.add_argument("--param", action="append", help="전략 파라미터 key=value (반복 가능)")
 
+    # 펀딩비 시계열은 backtest/optimize/walkforward 에만 연결되어 있다 (ml/portfolio는 옵션 없음)
+    fund = argparse.ArgumentParser(add_help=False)
+    f = fund.add_argument_group("펀딩비")
+    f.add_argument("--funding", choices=["off", "auto"], default="off",
+                   help="auto: Binance 선물이면 실제 펀딩비(8시간 정산)를 로드해 롱 지불/숏 수취로 반영. "
+                        "고정 연율 보유비용 기본값(연 10%%)은 이중 계상 방지를 위해 0이 된다 "
+                        "(--holding-cost를 지정하면 추가 부과)")
+
     p = argparse.ArgumentParser(description="quant-lab 백테스트/리서치 CLI")
     sub = p.add_subparsers(dest="command", required=True)
-    sub.add_parser("backtest", parents=[common, single], help="단일 파라미터 백테스트")
-    opt = sub.add_parser("optimize", parents=[common, single], help="그리드 서치 (인샘플)")
-    wfp = sub.add_parser("walkforward", parents=[common, single], help="워크포워드 검증")
+    sub.add_parser("backtest", parents=[common, single, fund], help="단일 파라미터 백테스트")
+    opt = sub.add_parser("optimize", parents=[common, single, fund], help="그리드 서치 (인샘플)")
+    wfp = sub.add_parser("walkforward", parents=[common, single, fund], help="워크포워드 검증")
     pf = sub.add_parser("portfolio", parents=[common], help="여러 종목 × 여러 전략 포트폴리오 백테스트")
     pg = pf.add_argument_group("포트폴리오")
     pg.add_argument("--strategies", required=True,
