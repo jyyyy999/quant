@@ -166,6 +166,35 @@ def plot_is_oos(windows: pd.DataFrame, metric: str) -> str:
     return _fig_to_b64(fig)
 
 
+def plot_ml_is_oos(windows: pd.DataFrame, metric: str, title: str, ref: float = 0.0) -> str:
+    """ML fold 별 IS(학습 창) vs OOS(다음 검증 구간) 막대. ref = 기준선 (AUC는 0.5)."""
+    fig, ax = plt.subplots(figsize=(11, 2.8))
+    x = np.arange(len(windows))
+    w = 0.38
+    ax.bar(x - w / 2 - 0.01, windows[f"is_{metric}"], w, color=C_STRAT, label=f"In-sample {metric} (train window)")
+    ax.bar(x + w / 2 + 0.01, windows[f"oos_{metric}"], w, color=C_BENCH, label=f"Out-of-sample {metric}")
+    ax.axhline(ref, color=AXIS, lw=0.8)
+    step = max(1, int(np.ceil(len(windows) / 12)))
+    labels = [pd.Timestamp(t).strftime("%Y-%m") for t in windows["train_end"]]
+    ax.set_xticks(x[::step], labels[::step], rotation=0)
+    ax.set_xlabel("test window start")
+    ax.set_title(title)
+    ax.legend(loc="lower right", bbox_to_anchor=(1.0, 1.0), ncols=2)
+    return _fig_to_b64(fig)
+
+
+def plot_feature_importance(imp: pd.DataFrame, top: int = 20) -> str:
+    """gain 비중 가로 막대 (오차막대 = fold 간 표준편차)."""
+    d = imp.head(top).iloc[::-1]
+    fig, ax = plt.subplots(figsize=(8, 0.28 * len(d) + 0.9))
+    ax.barh(d.index.astype(str), d["gain_share"] * 100, xerr=d["gain_share_std"] * 100, color=C_STRAT,
+            error_kw={"ecolor": INK2, "elinewidth": 0.8, "capsize": 2})
+    ax.set_xlabel("gain share (%) — mean across walk-forward folds")
+    ax.set_title("Feature importance (LightGBM gain)")
+    ax.grid(axis="y", visible=False)
+    return _fig_to_b64(fig)
+
+
 # ---------------------------------------------------------------------------
 # 표
 # ---------------------------------------------------------------------------
@@ -250,6 +279,8 @@ def build_report(
     wf_windows: pd.DataFrame | None = None,
     wf_metric: str = "sharpe",
     notes: list[str] | None = None,
+    feature_importance: pd.DataFrame | None = None,
+    ml_windows: pd.DataFrame | None = None,
 ) -> Path:
     """리포트 HTML을 만들고 경로를 반환한다."""
     from .metrics import compare_table
@@ -295,6 +326,39 @@ def build_report(
         parts.append(f"<p class='sub'>평균 IS {wf_metric} {is_mean:.2f} → 평균 OOS {wf_metric} {oos_mean:.2f}. "
                      "IS 대비 OOS 하락폭이 클수록 파라미터 선택이 노이즈에 맞춰졌을 가능성이 크다.</p>")
         parts.append(_table(_fmt_pct_cols(wf_windows), index=False))
+
+    if ml_windows is not None and len(ml_windows):
+        parts.append("<h2>ML 워크포워드: 인샘플 vs 아웃오브샘플</h2>")
+        parts.append(_img(plot_ml_is_oos(ml_windows, "auc", "Model AUC: IS vs OOS", ref=0.5), "auc is vs oos"))
+        parts.append(_img(plot_ml_is_oos(ml_windows, "sharpe", "Strategy Sharpe (after costs): IS vs OOS"),
+                          "sharpe is vs oos"))
+        mean = ml_windows.mean(numeric_only=True)
+        parts.append(
+            f"<p class='sub'>fold {len(ml_windows)}개 평균 — AUC IS {mean['is_auc']:.3f}"
+            + (f" / 검증(early stopping) {mean['val_auc']:.3f}" if "val_auc" in mean else "")
+            + f" → OOS {mean['oos_auc']:.3f}, "
+            f"정확도 IS {mean['is_accuracy'] * 100:.1f}% → OOS {mean['oos_accuracy'] * 100:.1f}%, "
+            f"Sharpe IS {mean['is_sharpe']:.2f} → OOS {mean['oos_sharpe']:.2f}. "
+            "IS = 각 fold 모델이 자기 학습 창에서 낸 결과(과적합 진단용), OOS = 학습에 쓰지 않은 다음 구간. "
+            "모델은 fold마다 그 시점 이전 데이터로만 재학습되며(purge+embargo), 성과는 비용 반영.</p>")
+        t = _fmt_pct_cols(ml_windows.drop(columns=[c for c in ml_windows.columns if c.endswith(("auc", "accuracy"))]))
+        for c in ml_windows.columns:
+            if c.endswith("auc"):
+                t[c] = ml_windows[c].map(lambda v: "-" if pd.isna(v) else f"{v:.3f}")
+            elif c.endswith("accuracy"):
+                t[c] = ml_windows[c].map(lambda v: "-" if pd.isna(v) else f"{v * 100:.1f}%")
+        parts.append(_table(t[list(ml_windows.columns)], index=False))
+
+    if feature_importance is not None and len(feature_importance):
+        parts.append("<h2>피처 중요도</h2>")
+        parts.append(_img(plot_feature_importance(feature_importance), "feature importance"))
+        fi = feature_importance.copy()
+        fi["gain_share"] = fi["gain_share"].map(lambda v: f"{v * 100:.1f}%")
+        fi["gain_share_std"] = fi["gain_share_std"].map(lambda v: f"{v * 100:.1f}%")
+        parts.append("<p class='sub'>각 fold 모델의 gain 중요도를 fold 내 비중으로 정규화한 뒤 평균. "
+                     "표준편차가 크면 구간마다 중요 피처가 바뀐다는 뜻(불안정).</p>")
+        parts.append(_table(fi.rename(columns={"gain_share": "gain 비중", "gain_share_std": "fold 간 표준편차",
+                                               "n_folds": "fold 수"})))
 
     if fee_df is not None and len(fee_df):
         parts.append("<h2>비용 민감도 (수수료+슬리피지 1x / 2x / 3x)</h2>")
