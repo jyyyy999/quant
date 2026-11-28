@@ -1,0 +1,5 @@
+config	run_id	finished_kst	state	exit
+us_etf_1d	20261128T152424Z_us_etf_1d	2026-11-29 00:33:30	complete	0
+us_etf_1d_2x	20261128T153331Z_us_etf_1d_2x	2026-11-29 00:43:37	complete	0
+crypto_1d	20261128T154338Z_crypto_1d	2026-11-29 00:44:57	complete	0
+crypto_1d_2x	20261128T154458Z_crypto_1d_2x	2026-11-29 00:46:20	complete	0
