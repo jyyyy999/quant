@@ -192,8 +192,13 @@ def source_label(args: argparse.Namespace) -> str:
 
 
 def track_run(args: argparse.Namespace, command: str, data: pd.DataFrame, label: str, cfg: BacktestConfig,
-              metrics: dict, report_path: Path, params: dict, grid: dict | None = None) -> int:
-    """실행 이력을 results.db에 저장하고 행 id를 반환한다 (리포트 생성 후 호출)."""
+              metrics: dict, report_path: Path, params: dict, grid: dict | None = None,
+              period: tuple[pd.Timestamp, pd.Timestamp] | None = None) -> int:
+    """실행 이력을 results.db에 저장하고 행 id를 반환한다 (리포트 생성 후 호출).
+
+    period: 지표가 계산된 실제 구간 (생략 시 데이터 전체). walkforward는 OOS 구간을 넘긴다.
+    """
+    start, end = period if period is not None else (data.index[0], data.index[-1])
     run_id = record_run(RunRecord(
         command=command,
         strategy=args.strategy,
@@ -203,8 +208,8 @@ def track_run(args: argparse.Namespace, command: str, data: pd.DataFrame, label:
         symbol=label,
         metrics=metrics,
         interval=args.interval if args.source in ("binance", "yfinance", "synthetic") else None,
-        start_date=data.index[0].strftime("%Y-%m-%d"),
-        end_date=data.index[-1].strftime("%Y-%m-%d"),
+        start_date=pd.Timestamp(start).strftime("%Y-%m-%d"),
+        end_date=pd.Timestamp(end).strftime("%Y-%m-%d"),
         fee_bps=cfg.fee_bps,
         slippage_bps=cfg.slippage_bps,
         holding_cost_annual=cfg.holding_cost_annual,
@@ -295,8 +300,9 @@ def cmd_walkforward(args: argparse.Namespace) -> Path:
                         fee_df=fee_df, wf_windows=w, wf_metric=args.metric, notes=[note])
     # 워크포워드 지표는 OOS 기준. 창별 선택 파라미터를 함께 남긴다.
     selected = [{k: row[f"param_{k}"] for k in grid} for row in w.to_dict("records")]
+    oos_period = (wf.oos.returns.index[0], wf.oos.returns.index[-1])  # 지표가 계산된 실제 OOS 구간
     track_run(args, "walkforward", data, label, cfg, result_metrics(wf.oos), path,
-              {"base": base, "windows": len(w), "selected_per_window": selected}, grid=grid)
+              {"base": base, "windows": len(w), "selected_per_window": selected}, grid=grid, period=oos_period)
     print(f"\n리포트: {path}")
     return path
 

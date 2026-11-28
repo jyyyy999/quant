@@ -2,6 +2,7 @@
 
 import sqlite3
 
+import pandas as pd
 import pytest
 
 import run
@@ -105,8 +106,12 @@ def test_cli_backtest_optimize_walkforward_then_history(tmp_path, monkeypatch, c
     assert set(df["source"]) == {"synthetic"}
     assert set(df["report_path"].str.endswith(".html")) == {True}
     wf = df[df["command"] == "walkforward"].iloc[0]
+    bt = df[df["command"] == "backtest"].iloc[0]
     assert "selected_per_window" in wf["params_json"]
     assert wf["grid_json"] is not None
+    # walkforward 지표는 OOS 구간(첫 학습 창 이후)만 해당하므로, 저장 구간도 그 뒤에서 시작해야 한다
+    assert pd.Timestamp(wf["start_date"]) >= pd.Timestamp(bt["start_date"]) + pd.Timedelta(days=200)
+    assert wf["end_date"] >= wf["start_date"]
 
     capsys.readouterr()
     run.main(["history", "--top", "2", "--sort", "sharpe"])
