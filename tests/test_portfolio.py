@@ -14,6 +14,7 @@ from quant.portfolio import (
     REBALANCES,
     CloseOnlyWarning,
     allocation_weights,
+    book_config,
     build_sleeves,
     portfolio_fee_sensitivity,
     rebalance_flags,
@@ -231,12 +232,60 @@ def test_fee_sensitivity_is_monotonic(stock_panel):
 
 
 @pytest.mark.parametrize("allocation", ALLOCATIONS)
-def test_gross_exposure_never_exceeds_max_leverage(stock_panel, allocation):
+def test_gross_exposure_respects_strategy_leverage_caps(stock_panel, allocation):
+    """합산 상한 = max(cfg 상한, max_leverage 파라미터를 가진 전략 상한). 파라미터 없는 전략만이면 cfg 상한."""
     cfg = BacktestConfig(fee_bps=1, slippage_bps=1, market="stock", max_leverage=1.0)
-    pr = run_portfolio(stock_panel, [get_strategy("ts_momentum", allow_short=True),
-                                     get_strategy("sma_cross", allow_short=True), "xsec_momentum"],
-                       cfg, allocation, "weekly")
+    plain = [get_strategy("sma_cross", allow_short=True), "xsec_momentum"]
+    pr = run_portfolio(stock_panel, plain, cfg, allocation, "weekly")
     assert pr.result.gross_exposure.max() <= 1.0 + 1e-9
+
+    mixed = [get_strategy("ts_momentum", allow_short=True), *plain]
+    assert book_config(cfg, mixed).max_leverage == 2.0
+    assert book_config(cfg, plain).max_leverage == 1.0
+    pr = run_portfolio(stock_panel, mixed, cfg, allocation, "weekly")
+    assert pr.result.gross_exposure.max() <= 2.0 + 1e-9
+    capped = [get_strategy("ts_momentum", allow_short=True, max_leverage=1.0), *plain]
+    pr = run_portfolio(stock_panel, capped, cfg, allocation, "weekly")
+    assert pr.result.gross_exposure.max() <= 1.0 + 1e-9
+
+
+def test_single_ts_momentum_sleeve_matches_run_strategy(stock_panel):
+    """max_leverage=2 전략의 sleeve도 cfg 상한(1.0)에 잘리지 않고 run_strategy와 같은 결과를 낸다."""
+    one = stock_panel[["A"]]
+    one.attrs.update(stock_panel.attrs)
+    strat = get_strategy("ts_momentum")
+    cfg = BacktestConfig(fee_bps=4, slippage_bps=1, holding_cost_annual=0.05, market="stock", max_leverage=1.0)
+    pr = run_portfolio(one, [strat], cfg, "equal", "monthly")
+    ref_data = pd.DataFrame({"close": one["A"]})
+    ref_data.attrs.update(one.attrs)
+    ref = run_strategy(ref_data, strat, cfg)
+    assert ref.gross_exposure.max() > 1.0 + 1e-6  # 테스트가 의미 있으려면 실제로 1배를 넘어야 한다
+    pd.testing.assert_series_equal(pr.result.returns, ref.returns, rtol=1e-9, atol=1e-12, check_names=False)
+    assert pr.result.positions.to_numpy() == pytest.approx(ref.positions.to_numpy(), abs=1e-12)
+
+
+@pytest.mark.parametrize("allocation", ["equal", "inv_vol"])
+def test_executed_exposure_matches_shares_times_sleeve_targets(stock_panel, allocation):
+    """엔진이 합산 포지션을 비례 축소하지 않는다 → 집행 목표 = Σ shares_k × sleeve 목표."""
+    cfg = BacktestConfig(fee_bps=4, slippage_bps=1, market="stock", max_leverage=1.0)
+    strategies = [get_strategy("ts_momentum"), get_strategy("sma_cross"), "xsec_momentum"]
+    pr = run_portfolio(stock_panel, strategies, cfg, allocation, "weekly", vol_window=40)
+    sleeves = build_sleeves(stock_panel, strategies, "stock")
+    expected = sum(panel.mul(pr.shares[name], axis=0) for name, (_, panel) in sleeves.items())
+    assert pr.result.gross_exposure.max() > 1.0 + 1e-6  # 상한 1.0이었다면 잘렸을 구간이 있다
+    pd.testing.assert_frame_equal(pr.result.targets, expected, rtol=1e-9, atol=1e-12, check_freq=False)
+    # sleeve별 실현 기여: sleeve 자체 gross 수익에 share를 곱해 더한 것이 합산 gross와 (드리프트 정의상) 일치
+    lagged = pr.shares.shift(1).fillna(0.0)
+    assert (lagged * pr.sleeve_returns).sum(axis=1).to_numpy() == pytest.approx(
+        pr.result.gross_returns.to_numpy(), abs=1e-12)
+
+
+def test_fee_sensitivity_does_not_reclip_leveraged_book(stock_panel):
+    cfg = BacktestConfig(fee_bps=4, slippage_bps=1, market="stock", max_leverage=1.0)
+    pr = run_portfolio(stock_panel, ["ts_momentum", "sma_cross"], cfg, "equal", "weekly")
+    assert pr.result.gross_exposure.max() > 1.0 + 1e-6
+    df = portfolio_fee_sensitivity(stock_panel, pr, cfg)
+    assert df["total_return"].iloc[0] == pytest.approx(pr.result.equity.iloc[-1] - 1)
 
 
 # ---------------------------------------------------------------------------

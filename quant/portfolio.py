@@ -32,6 +32,8 @@ sleeve   : (전략, 종목) 한 쌍. 단일 종목 전략은 종목마다 sleeve
   종가만 쓰는 전략(sma_cross, rsi_reversion, bollinger, ts_momentum)은 영향이 없고,
   고가/저가를 쓰는 donchian은 '종가 채널' 변형으로 동작한다 → 해당 전략은 실행 시 CloseOnlyWarning을 내고
   PortfolioResult.close_only_strategies 에 기록된다 (감지는 high/low를 바꿔 신호가 달라지는지 보는 프로브).
+- 레버리지: sleeve는 전략의 max_leverage 파라미터(없으면 cfg.max_leverage)를 상한으로 계산하고, 합산 포지션의
+  상한은 그중 최댓값(book_config)이다. 그래서 엔진이 합산 포지션을 비례 축소하지 않고, 집행 비중이 shares와 일치한다.
 - 변동성이 0이거나 이력이 부족한 sleeve는 inv_vol / risk_parity 에서 배정 0 (나머지가 100%로 재정규화).
   활성 sleeve가 하나도 없으면 그 구간은 현금.
 """
@@ -51,7 +53,8 @@ from .research import effective_config
 from .strategies import Strategy, get_strategy
 
 __all__ = ["ALLOCATIONS", "REBALANCES", "CloseOnlyWarning", "PortfolioResult", "uses_high_low", "build_sleeves",
-           "rebalance_flags", "risk_parity_weights", "allocation_weights", "run_portfolio", "portfolio_fee_sensitivity"]
+           "book_config", "rebalance_flags", "risk_parity_weights", "allocation_weights", "run_portfolio",
+           "portfolio_fee_sensitivity"]
 
 ALLOCATIONS = ("equal", "inv_vol", "risk_parity")
 REBALANCES = {"daily": "D", "weekly": "W", "monthly": "M"}
@@ -133,6 +136,17 @@ def _unique(name: str, taken: dict) -> str:
     while f"{name}#{n}" in taken:
         n += 1
     return f"{name}#{n}"
+
+
+def book_config(cfg: BacktestConfig, strategies: Sequence[Strategy | str]) -> BacktestConfig:
+    """합산 포지션에 적용할 설정: 레버리지 상한 = max(cfg 상한, max_leverage 파라미터를 가진 전략들의 상한).
+
+    sleeve는 research.effective_config 규칙(전략의 max_leverage 파라미터 우선)으로 계산되므로, 합산 포지션도
+    같은 상한을 써야 엔진이 sleeve를 비례 축소하지 않는다. Σ share ≤ 1 이고 각 sleeve는 자기 상한 안이므로
+    합산 총노출은 이 값을 넘지 않는다 → 집행 비중 = shares × sleeve 목표 비중.
+    """
+    caps = [cfg.max_leverage] + [s.max_leverage for s in _resolve(strategies) if "max_leverage" in s.params]
+    return replace(cfg, max_leverage=max(caps))
 
 
 def _sleeve_gross_returns(closes: pd.DataFrame, sleeves: dict[str, tuple[Strategy, pd.DataFrame]],
@@ -278,16 +292,19 @@ def run_portfolio(closes: pd.DataFrame, strategies: Sequence[Strategy | str], cf
 
     prices = closes.copy()
     prices.attrs.update(closes.attrs)
-    res = run_backtest(prices, target, cfg)
+    res = run_backtest(prices, target, book_config(cfg, strategies))
     return PortfolioResult(res, shares, rets, dates, allocation, rebalance, close_only)
 
 
 def portfolio_fee_sensitivity(closes: pd.DataFrame, pr: PortfolioResult, cfg: BacktestConfig,
                               multipliers: tuple[float, ...] = (1.0, 2.0, 3.0)) -> pd.DataFrame:
-    """합산 목표 비중을 고정한 채 수수료+슬리피지만 1x/2x/3x로 바꿔 재평가 (research.fee_sensitivity와 같은 열)."""
+    """합산 목표 비중을 고정한 채 수수료+슬리피지만 1x/2x/3x로 바꿔 재평가 (research.fee_sensitivity와 같은 열).
+
+    레버리지 상한은 결과에 저장된 설정(book_config)을 써서 합산 비중이 다시 클리핑되지 않는다.
+    """
     rows = []
     for m in multipliers:
-        met = result_metrics(run_backtest(closes, pr.result.targets, cfg.scaled(m)))
+        met = result_metrics(run_backtest(closes, pr.result.targets, pr.result.config.scaled(m)))
         rows.append({"cost_mult": m, "fee_bps": cfg.fee_bps * m, "slippage_bps": cfg.slippage_bps * m,
                      "total_return": met["total_return"], "cagr": met["cagr"],
                      "sharpe": met["sharpe"], "max_drawdown": met["max_drawdown"]})
