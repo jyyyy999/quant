@@ -36,6 +36,23 @@
   실행 로그는 `research/logs/`에 커밋한다.
 - 테스트: `tests/test_research_matrix_funding.py`, `tests/test_research_configs.py`, `tests/test_summarize_matrix.py`.
 
+### 리서치 매트릭스: --jobs · 이어하기 · 데이터 1회 로드 · 진행 로그
+- **`--jobs N`** (`python run.py research ... --jobs 4` 또는 `python -m quant.research.matrix --config ... --jobs 4`):
+  병렬 프로세스 수. **기본값이 CPU 코어 수 → CPU 코어 수 - 2(최소 1)로 바뀌었다** (`default_jobs()`). 우선순위: `--jobs` → 설정의 `workers` → 기본값.
+  기존 `--workers`는 같은 옵션의 별칭으로 계속 동작. `run_matrix(..., jobs=)` 키워드 추가 (`workers=`도 유지).
+- **이어하기 (CLI 기본 동작)**: 조합이 끝날 때마다 `combos/<idx>_….json`(원자적 쓰기)과 `status.json`을 남긴다. 같은 설정으로 다시 실행하면
+  같은 이름·같은 `config.yaml`(workers 제외)의 미완료 run을 찾아 완료 조합은 건너뛰고 나머지만 실행한 뒤 `matrix.parquet`/`errors.json`을 다시 만든다.
+  `--resume RUN_ID`로 지정, `--fresh`로 새 run 강제. 설정이 다른 run은 이어하지 않는다 (지정 시 설정 오류).
+  walkforward 단계 실패는 완료로 기록(재실행해도 같음), data/worker 단계 실패는 남아 있으면 `status=incomplete`로 두고 다음 실행 때 재시도.
+  `run_matrix()`의 기본값은 `resume=None`(항상 새 run)으로 기존 API 동작 유지.
+  - `results.db` 기록이 실행 끝 일괄 → **조합 완료 시점**으로 바뀌었다 (이어하기 때 중복 기록 없음).
+- **데이터 1회 로드**: (종목, 간격) 데이터와 펀딩비를 메인 프로세스에서 한 번만 로드하고(이어하기 땐 남은 조합의 것만),
+  워커에는 프로세스 풀 initializer로 **워커당 한 번만** 전달한다. 이전에는 조합(task)마다 DataFrame을 직렬화해 보냈다.
+- **진행 로그**: 조합마다 `[진행] 완료/전체 (%) · ok|실패 전략 · 종목 · 간격 · 경과 · 남은 시간 약 …`을 출력하고(즉시 flush),
+  run 디렉터리의 `run.log`에 시각과 함께 덧붙인다.
+- 결과(`matrix.parquet` 스키마·값)는 변경 없음. 테스트: `tests/test_research_matrix_resume.py`
+  (중단 후 이어하기 = 중단 없는 실행과 동일, 순차/병렬, 설정 불일치 거부, 재시도 규칙, 데이터 1회 로드, 진행 로그, CLI).
+
 ### 엔진: 펀딩비 시계열 반영 (공개 API 변경 — 리뷰 필수)
 - **`run_backtest(prices, target, config=None, funding=None)`**: `funding: pd.Series | None` 인자 추가.
   `data.load_binance_funding(...)["funding_rate"]` 형식(정산 시각 인덱스, 값 = 정산당 펀딩비)을 받는다.
