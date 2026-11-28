@@ -68,8 +68,12 @@ import quant.data as qd
 # 여러 종목을 한 번에 종가 패널로 로드 (Binance 선물/현물, yfinance)
 panel = qd.load_universe(["BTCUSDT", "ETHUSDT"], interval="4h", market="futures")
 
-# Binance USDT-M 펀딩비 히스토리 (엔진 연동은 아직 없음)
+# Binance USDT-M 펀딩비 히스토리
 funding = qd.load_binance_funding("BTCUSDT")
+
+# 엔진에 펀딩비 시계열을 넘기면 각 정산 시각의 포지션 × 펀딩비가 반영된다 (롱 지불 / 숏 수취)
+from quant.engine import run_backtest
+res = run_backtest(prices, target, cfg, funding=funding["funding_rate"])
 ```
 
 OHLCV 캐시는 `data/*.parquet`에 저장되며, 마지막 봉 이후분만 증분 갱신합니다.
@@ -88,6 +92,7 @@ OHLCV 캐시는 `data/*.parquet`에 저장되며, 마지막 봉 이후분만 증
 | `--metric` | 파라미터 선택 기준 (기본 `sharpe`) |
 | `--fee-bps`, `--slippage-bps` | 편도 수수료 / 슬리피지 |
 | `--holding-cost`, `--holding-side` | 연율 보유비용(펀딩·대차)과 부과 방향(both/long/short) |
+| `--funding auto` | Binance 선물이면 실제 펀딩비를 자동 로드해 반영 (backtest / optimize / walkforward). 고정 연율 보유비용 기본값(10%)은 이중 계상 방지를 위해 0이 됨 |
 | `--leverage` | \|포지션\| 상한 (기본 1). `max_leverage` 파라미터가 있는 전략은 그 값 사용 |
 | `--refresh` / `--no-cache` | 캐시 무시 재다운로드 / 캐시 미사용 |
 
@@ -114,6 +119,8 @@ OHLCV 캐시는 `data/*.parquet`에 저장되며, 마지막 봉 이후분만 증
 ### 비용
 - 거래비용 = 회전율 `|Δposition|` × (수수료 + 슬리피지). 0→1→0 왕복은 정확히 2×(수수료+슬리피지) (테스트로 검증).
 - 보유비용 = 연율 / 연간 바 수 × |포지션| (방향 선택 가능).
+- 펀딩비 시계열(선택) = 정산 시각마다 position × 펀딩비 (롱 지불 / 숏 수취). 바 안의 정산은 합산하고,
+  바 종가와 같은 시각의 정산은 그 바에서 청산되는 포지션이 낸다 (같은 종가에 진입한 포지션은 내지 않음). `holding_costs`에 포함된다.
 
 ### 연율화
 - 크립토 365일(24/7): 1h=8760, 4h=2190, 1d=365. 주식 일봉 252.

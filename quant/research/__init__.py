@@ -53,9 +53,11 @@ def effective_config(strategy: Strategy, cfg: BacktestConfig) -> BacktestConfig:
 
 def run_strategy(data: Data, strategy: Strategy, cfg: BacktestConfig,
                  start: pd.Timestamp | None = None,
-                 end: pd.Timestamp | None = None) -> BacktestResult:
+                 end: pd.Timestamp | None = None,
+                 funding: pd.Series | None = None) -> BacktestResult:
     """전략 실행. 평가 구간 [start, end)만 백테스트하되,
     신호는 end 이전의 *모든* 데이터로 계산한다 → 지표 워밍업에 start 이전 데이터 사용 (룩어헤드 아님).
+    funding: 펀딩비 시계열 (선택). 엔진이 평가 구간의 정산 시각만 사용하므로 슬라이스하지 않고 그대로 넘긴다.
     """
     hist = slice_time(data, None, end)
     target = strategy.generate(hist)
@@ -63,7 +65,7 @@ def run_strategy(data: Data, strategy: Strategy, cfg: BacktestConfig,
         target = target[target.index >= start]
     prices = prices_of(slice_time(hist, start, None))
     prices.attrs.update(data.attrs)
-    return run_backtest(prices, target, effective_config(strategy, cfg))
+    return run_backtest(prices, target, effective_config(strategy, cfg), funding)
 
 
 # ---------------------------------------------------------------------------
@@ -79,7 +81,7 @@ def iter_grid(grid: dict[str, list], base: dict[str, Any] | None = None):
 def grid_search(data: Data, strategy_name: str, grid: dict[str, list], cfg: BacktestConfig,
                 constraint: str | None = None, base_params: dict[str, Any] | None = None,
                 start: pd.Timestamp | None = None, end: pd.Timestamp | None = None,
-                sort_by: str = "sharpe") -> pd.DataFrame:
+                sort_by: str = "sharpe", funding: pd.Series | None = None) -> pd.DataFrame:
     """파라미터 조합별 지표 표. 제약을 만족하지 않는 조합은 건너뛴다.
 
     제약식은 전략 기본값까지 합친 전체 파라미터로 평가한다.
@@ -91,7 +93,7 @@ def grid_search(data: Data, strategy_name: str, grid: dict[str, list], cfg: Back
         if not check_constraint(constraint, full):
             continue
         strat = get_strategy(strategy_name, **params)
-        res = run_strategy(data, strat, cfg, start, end)
+        res = run_strategy(data, strat, cfg, start, end, funding)
         m = result_metrics(res)
         rows.append({**{k: params[k] for k in grid}, **m})
     if not rows:
@@ -125,12 +127,13 @@ class WalkForwardResult:
     benchmark: BacktestResult      # 같은 OOS 구간의 B&H
     target: pd.Series | pd.DataFrame
     prices: pd.Series | pd.DataFrame  # OOS 구간 가격 (재평가용)
+    funding: pd.Series | None = None  # OOS 재평가(oos_fee_sensitivity)에 쓰는 펀딩비 시계열
 
 
 def walk_forward(data: Data, strategy_name: str, grid: dict[str, list], cfg: BacktestConfig,
                  train_days: float, test_days: float, constraint: str | None = None,
                  base_params: dict[str, Any] | None = None, metric: str = "sharpe",
-                 min_train_bars: int = 50) -> WalkForwardResult:
+                 min_train_bars: int = 50, funding: pd.Series | None = None) -> WalkForwardResult:
     """롤링 워크포워드.
 
     각 창: [train_start, train_end)에서 그리드 서치 → metric 최고 파라미터 선택
@@ -154,7 +157,7 @@ def walk_forward(data: Data, strategy_name: str, grid: dict[str, list], cfg: Bac
         if len(train_slice) < min_train_bars or len(test_slice) < 2:
             break
         gs = grid_search(data, strategy_name, grid, cfg, constraint, base_params,
-                         start=t0, end=train_end, sort_by=metric)
+                         start=t0, end=train_end, sort_by=metric, funding=funding)
         chosen = best_params(gs, list(grid), metric)
         strat = get_strategy(strategy_name, **{**(base_params or {}), **chosen})
 
@@ -163,7 +166,7 @@ def walk_forward(data: Data, strategy_name: str, grid: dict[str, list], cfg: Bac
         tgt = tgt[tgt.index >= train_end]
         targets.append(tgt)
 
-        oos_single = result_metrics(run_strategy(data, strat, cfg, train_end, test_end))
+        oos_single = result_metrics(run_strategy(data, strat, cfg, train_end, test_end, funding))
         windows.append({
             "train_start": t0, "train_end": train_end, "test_end": test_end,
             **{f"param_{k}": v for k, v in chosen.items()},
@@ -186,20 +189,21 @@ def walk_forward(data: Data, strategy_name: str, grid: dict[str, list], cfg: Bac
     lev_values = grid.get("max_leverage") or [(base_params or {}).get(
         "max_leverage", get_strategy(strategy_name).params.get("max_leverage", cfg.max_leverage))]
     lev_cfg = replace(cfg, max_leverage=float(max(lev_values)))
-    oos = run_backtest(prices, target, lev_cfg)
-    bench = buy_and_hold(prices, cfg)
-    return WalkForwardResult(pd.DataFrame(windows), oos, bench, target, prices)
+    oos = run_backtest(prices, target, lev_cfg, funding)
+    bench = buy_and_hold(prices, cfg)  # 비교 기준 B&H는 비용(펀딩 포함) 없음
+    return WalkForwardResult(pd.DataFrame(windows), oos, bench, target, prices, funding)
 
 
 # ---------------------------------------------------------------------------
 # 과최적화 점검
 # ---------------------------------------------------------------------------
 def fee_sensitivity(data: Data, strategy: Strategy, cfg: BacktestConfig,
-                    multipliers: tuple[float, ...] = (1.0, 2.0, 3.0)) -> pd.DataFrame:
-    """수수료+슬리피지를 1x/2x/3x로 늘렸을 때 성과 변화."""
+                    multipliers: tuple[float, ...] = (1.0, 2.0, 3.0),
+                    funding: pd.Series | None = None) -> pd.DataFrame:
+    """수수료+슬리피지를 1x/2x/3x로 늘렸을 때 성과 변화 (펀딩비는 배수 적용 없이 그대로 반영)."""
     rows = []
     for m in multipliers:
-        res = run_strategy(data, strategy, cfg.scaled(m))
+        res = run_strategy(data, strategy, cfg.scaled(m), funding=funding)
         met = result_metrics(res)
         rows.append({"cost_mult": m, "fee_bps": cfg.fee_bps * m, "slippage_bps": cfg.slippage_bps * m,
                      "total_return": met["total_return"], "cagr": met["cagr"],
@@ -213,7 +217,7 @@ def oos_fee_sensitivity(wf: WalkForwardResult, cfg: BacktestConfig,
     rows = []
     for m in multipliers:
         c = replace(wf.oos.config, fee_bps=cfg.fee_bps * m, slippage_bps=cfg.slippage_bps * m)
-        met = result_metrics(run_backtest(wf.prices, wf.target, c))
+        met = result_metrics(run_backtest(wf.prices, wf.target, c, wf.funding))
         rows.append({"cost_mult": m, "fee_bps": cfg.fee_bps * m, "slippage_bps": cfg.slippage_bps * m,
                      "total_return": met["total_return"], "cagr": met["cagr"],
                      "sharpe": met["sharpe"], "max_drawdown": met["max_drawdown"]})

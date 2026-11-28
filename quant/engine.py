@@ -12,6 +12,18 @@ target[t] 이후 값이 과거 수익률에 영향을 줄 수 없다. (tests/tes
 ----
 - 거래비용: 회전율 |position[t] - position[t-1]| × (fee_bps + slippage_bps) / 1e4
 - 보유비용: 연율 rate를 바 단위로 나눠 |position| 에 부과 (크립토 펀딩 / 주식 공매도 대차비용)
+- 펀딩비 시계열(선택, `run_backtest(funding=...)`): 정산 시각 s마다 position × funding_rate 를 부과한다.
+  롱은 양의 펀딩비를 지불하고 숏은 수취한다 (음의 펀딩비는 반대). 결과는 `holding_costs`에 합산된다
+  (부호 있음: 숏이 펀딩을 받으면 음수). 고정 연율 보유비용과 동시에 주면 둘 다 부과되므로 이중 계상에 주의.
+  - 바 t의 수익률은 close[t-1]→close[t] 구간 (open[t-1]+step, open[t]+step] 에 대응한다.
+    정산 시각 s가 이 구간 안에 있으면 (구간 끝 포함, 시작 제외) 바 t의 보유 포지션 position[t]에 부과한다.
+    → 1d/4h/1h 어느 간격이든 한 바 안의 정산 시각들이 합산된다.
+  - 경계: 바 종가와 같은 시각의 정산은 그 바에서 *청산되는* 포지션이 낸다. 같은 종가에 체결되는
+    신규 포지션은 그 정산을 내지 않는다 (체결은 종가 직후이므로).
+  - 룩어헤드 없음: 바 t의 펀딩 비용은 position[t] (= target[t-1])와 바 t 구간 안의 정산만 사용한다.
+    펀딩비는 신호 계산에 쓰이지 않는다.
+  - 부과 금액은 position(자본 대비 비중) × 펀딩비다. 실제 펀딩은 정산 시점 마크가격 기준 명목가치에
+    부과되므로 가격 변동으로 달라진 명목가치와의 차이는 무시한다 (위 '단순화 가정'과 같은 취급).
 
 단순화 가정 (README에도 명시)
 - 목표 비중이 변하지 않으면 거래가 없다고 본다 (가격 드리프트로 인한 비중 변화의 리밸런싱 비용 무시).
@@ -26,6 +38,7 @@ target[t] 이후 값이 과거 수익률에 영향을 줄 수 없다. (tests/tes
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -131,10 +144,54 @@ def _as_frame(x: pd.Series | pd.DataFrame, name: str = "asset") -> pd.DataFrame:
     return x
 
 
+def _utc_ns(index: pd.DatetimeIndex) -> np.ndarray:
+    """DatetimeIndex(naive는 UTC로 간주)를 UTC 기준 datetime64[ns] 배열로."""
+    ix = pd.DatetimeIndex(index)
+    ix = ix.tz_localize("UTC") if ix.tz is None else ix.tz_convert("UTC")
+    return ix.tz_localize(None).to_numpy(dtype="datetime64[ns]")
+
+
+def _funding_per_bar(funding: pd.Series, index: pd.DatetimeIndex) -> tuple[np.ndarray, np.ndarray]:
+    """정산 시각별 펀딩비를 바 단위로 합산한다.
+
+    index는 바 *시작* 시각. 바 t의 수익률 구간은 (open[t-1]+step, open[t]+step] 이며
+    step은 인덱스 간격의 중앙값이다. 정산 시각 s는 s가 속한 구간의 바에 합산된다
+    (구간 끝 포함 / 시작 제외, 첫 바 이전과 마지막 바 종가 이후 정산은 버린다).
+    반환: (바별 펀딩비 합, 바별 구간이 펀딩 데이터 범위와 겹치는지 여부)
+    """
+    if not isinstance(funding, pd.Series):
+        raise TypeError("funding은 pd.Series (정산 시각 인덱스, 값=funding_rate)여야 합니다. "
+                        "load_binance_funding 결과라면 df['funding_rate']를 넘기세요")
+    if not isinstance(funding.index, pd.DatetimeIndex):
+        raise TypeError("funding 인덱스는 DatetimeIndex(정산 시각)여야 합니다")
+    if funding.index.duplicated().any():
+        raise ValueError("funding 인덱스에 중복된 정산 시각이 있습니다")
+    f = funding.astype(float).dropna().sort_index()
+    n = len(index)
+    sums = np.zeros(n)
+    covered = np.zeros(n, dtype=bool)
+    if n < 2:
+        return sums, covered
+    opens = _utc_ns(index)
+    step = np.timedelta64(int(np.median(np.diff(opens).astype("int64"))), "ns")
+    closes = opens + step
+    if len(f) == 0:
+        return sums, covered
+    times = _utc_ns(f.index)
+    # 종가 시각이 s 이상인 첫 바 = s가 구간 (close[t-1], close[t]] 에 들어가는 바 t
+    bins = np.searchsorted(closes, times, side="left")
+    keep = (bins >= 1) & (bins < n)  # bins==0: 첫 바 이전(보유 불가), bins==n: 마지막 종가 이후
+    sums = np.bincount(bins[keep], weights=f.to_numpy()[keep], minlength=n)[:n]
+    window_start = np.concatenate([closes[:1] - step, closes[:-1]])
+    covered = (closes >= times[0]) & (window_start < times[-1])
+    return sums, covered
+
+
 def run_backtest(
     prices: pd.Series | pd.DataFrame,
     target: pd.Series | pd.DataFrame,
     config: BacktestConfig | None = None,
+    funding: pd.Series | None = None,
 ) -> BacktestResult:
     """목표 포지션 시계열로 백테스트를 실행한다. ⚠️ 공개 API — 변경 시 리뷰 필수.
 
@@ -142,6 +199,10 @@ def run_backtest(
     target : 목표 포지션 (shift 전, 바 t 종가 기준). 단일 종목은 Series, 다종목은 종목별 비중 DataFrame.
              인덱스가 prices와 다르면 prices 인덱스로 맞추고 빈 곳은 0.
     config : 비용/레버리지 설정. 연율화 계수는 config.periods_per_year → 없으면 인덱스로 추론.
+    funding: 펀딩비 시계열 (선택, 단일 종목 전용). 인덱스=정산 시각(UTC, 보통 8시간마다),
+             값=정산당 펀딩비 (0.0001 = 0.01%; `data.load_binance_funding(...)["funding_rate"]` 형식).
+             각 정산 시각에 보유 중인 포지션 × 펀딩비를 부과한다 (롱은 양의 펀딩비 지불, 숏은 수취).
+             바 안의 정산들은 합산하며 `holding_costs`에 포함된다. None이면 기존 결과와 완전히 동일.
     반환   : BacktestResult (position = target.shift(1) 적용 후 결과)
     """
     cfg = config or BacktestConfig()
@@ -192,6 +253,20 @@ def run_backtest(
         exposure = pos.abs().sum(axis=1)
     holding_cost = exposure * cfg.holding_cost_annual / ppy
 
+    funding_rate = None
+    if funding is not None:
+        if close.shape[1] != 1:
+            raise ValueError("funding은 단일 종목 백테스트에서만 지원합니다 (종목별 펀딩비 미지원)")
+        per_bar, covered = _funding_per_bar(funding, close.index)
+        funding_rate = pd.Series(per_bar, index=close.index)
+        # 롱(+)은 양의 펀딩비를 지불(비용 +), 숏(−)은 수취(비용 −)
+        holding_cost = holding_cost + pos.iloc[:, 0] * funding_rate
+        uncovered = int(((pos.abs().sum(axis=1) > 1e-12).to_numpy() & ~covered).sum())
+        if uncovered:
+            warnings.warn(f"펀딩비 데이터가 포지션 보유 {uncovered}개 바의 구간을 덮지 않습니다 — "
+                          "해당 바의 펀딩비는 0으로 계산됩니다 (펀딩비를 더 일찍/늦게까지 로드하세요)",
+                          UserWarning, stacklevel=2)
+
     net = gross_ret - trading_cost - holding_cost
     equity = (1.0 + net).cumprod()
     # 파산(자본 ≤ 0) 이후는 0으로 고정
@@ -201,24 +276,27 @@ def run_backtest(
         net.loc[first:] = 0.0
         net.loc[first] = -1.0
 
-    trades = extract_trades(pos, asset_ret, cfg, ppy)
+    trades = extract_trades(pos, asset_ret, cfg, ppy, funding_rate)
     return BacktestResult(net, gross_ret, trading_cost, holding_cost, equity, pos, tgt,
                           turnover, trades, ppy, cfg)
 
 
 def extract_trades(pos: pd.DataFrame, asset_ret: pd.DataFrame, cfg: BacktestConfig,
-                   ppy: float) -> pd.DataFrame:
+                   ppy: float, funding_rate: pd.Series | None = None) -> pd.DataFrame:
     """보유 포지션에서 트레이드 목록을 추출한다. ⚠️ 공개 API — 컬럼 변경 시 리뷰 필수.
 
     트레이드 = 같은 방향(부호)의 0이 아닌 포지션이 연속된 구간.
     - entry_time: 진입 체결 바 (첫 보유 바의 직전 바 종가)
     - exit_time : 청산 체결 바 (마지막 보유 바의 종가). 데이터 끝까지 보유 중이면 open=True
     - return    : 포지션 크기와 무관한 '단위 노출' 기준 수익률
-                  = Π(1 + 방향×r − 보유비용 − [첫 바]진입비용) × (1 − 청산비용) − 1
+                  = Π(1 + 방향×r − 보유비용 − 방향×펀딩비 − [첫 바]진입비용) × (1 − 청산비용) − 1
+    funding_rate: 바별로 합산된 펀딩비 (pos와 같은 인덱스, 선택). None이면 펀딩 없음.
     """
     records = []
     c = cfg.cost_rate
     idx = pos.index
+    fr = (np.zeros(len(idx)) if funding_rate is None
+          else funding_rate.reindex(idx).fillna(0.0).to_numpy(dtype=float))
     for col in pos.columns:
         p = pos[col].to_numpy()
         r = asset_ret[col].to_numpy()
@@ -238,7 +316,7 @@ def extract_trades(pos: pd.DataFrame, asset_ret: pd.DataFrame, cfg: BacktestConf
                             or (cfg.holding_cost_side == "long" and s > 0)
                             or (cfg.holding_cost_side == "short" and s < 0))
             h = cfg.holding_cost_annual / ppy if side_charged else 0.0
-            factors = 1.0 + seg - h
+            factors = 1.0 + seg - h - s * fr[i:j + 1]
             factors[0] -= c
             is_open = j == n - 1
             ret = float(np.prod(factors) * (1.0 if is_open else (1.0 - c)) - 1.0)
