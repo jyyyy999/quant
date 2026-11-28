@@ -5,12 +5,15 @@
       --param fast=20 --param slow=100 --fee-bps 4
   python run.py optimize --source yfinance --symbol SPY --strategy donchian --grid entry=20,55,100 --grid exit=10,20
   python run.py walkforward --source binance --symbol SOLUSDT --strategy ts_momentum --train 730 --test 180
+  python run.py portfolio --source yfinance --symbols SPY,QQQ,GLD --strategies sma_cross,ts_momentum
+      --allocation risk_parity --rebalance monthly
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +22,13 @@ import pandas as pd
 from quant import data as qd
 from quant.engine import BacktestConfig, buy_and_hold, infer_periods_per_year
 from quant.metrics import compare_table, format_table
+from quant.portfolio import (
+    ALLOCATIONS,
+    REBALANCES,
+    CloseOnlyWarning,
+    portfolio_fee_sensitivity,
+    run_portfolio,
+)
 from quant.report import REPORT_DIR, build_report
 from quant.research import (
     best_params,
@@ -32,6 +42,7 @@ from quant.research import (
 from quant.strategies import REGISTRY, get_strategy, list_strategies
 
 DEFAULT_XSEC_UNIVERSE = ["XLK", "XLF", "XLE", "XLV", "XLI", "XLY", "XLP", "XLU", "XLB"]
+DEFAULT_CRYPTO_UNIVERSE = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT"]
 
 # 시장별 기본 비용 가정 (CLI 인자로 덮어쓰기 가능)
 #   fee/slippage: 편도 bps, holding: 연율, side: 보유비용 부과 방향
@@ -255,6 +266,94 @@ def cmd_walkforward(args: argparse.Namespace) -> Path:
     return path
 
 
+def load_panel(args: argparse.Namespace) -> tuple[pd.DataFrame, str]:
+    """포트폴리오용 종가 패널 (주식/크립토 모두). (데이터, 라벨) 반환."""
+    market = market_of(args)
+    use_cache = not args.no_cache
+    default = DEFAULT_XSEC_UNIVERSE if market == "stock" else DEFAULT_CRYPTO_UNIVERSE
+    symbols = [s.strip().upper() for s in (args.symbols or ",".join(default)).split(",") if s.strip()]
+    if not symbols:
+        raise SystemExit("--symbols에 종목이 하나 이상 필요합니다")
+    if args.source == "yfinance":
+        frames = {s: qd.load_yfinance(s, args.interval, args.start, args.end, use_cache, args.refresh)
+                  for s in symbols}
+    elif args.source == "binance":
+        frames = {s: qd.load_binance(s, args.interval, args.binance_market, args.start, args.end,
+                                     use_cache, args.refresh) for s in symbols}
+    elif args.source == "synthetic":
+        frames = qd.generate_synthetic_universe(symbols, n_bars=args.bars, seed=args.seed, market=market)
+    else:
+        raise SystemExit("portfolio는 yfinance, binance, synthetic 소스만 지원합니다")
+    data = qd.closes_panel(frames)
+    data.attrs["market"] = market
+    data.attrs["periods_per_year"] = infer_periods_per_year(data.index, market, args.interval)
+    if len(data) < 50:
+        raise SystemExit(f"데이터가 너무 적습니다 ({len(data)} bars)")
+    return data, f"{len(symbols)} symbols"
+
+
+def parse_strategy_params(items: list[str] | None, names: list[str]) -> dict[str, dict[str, Any]]:
+    """--param '전략.키=값' → {전략: {키: 값}}."""
+    out: dict[str, dict[str, Any]] = {n: {} for n in names}
+    for it in items or []:
+        if "=" not in it or "." not in it.split("=", 1)[0]:
+            raise SystemExit(f"--param 형식 오류: {it} (portfolio에서는 전략.키=값, 예: sma_cross.fast=20)")
+        left, v = it.split("=", 1)
+        name, key = (x.strip() for x in left.split(".", 1))
+        if name not in out:
+            raise SystemExit(f"--param이 --strategies에 없는 전략을 가리킵니다: {name}")
+        out[name][key] = coerce(parse_value(v), REGISTRY[name].default_params.get(key))
+    return out
+
+
+def cmd_portfolio(args: argparse.Namespace) -> Path:
+    names = [n.strip() for n in args.strategies.split(",") if n.strip()]
+    unknown = [n for n in names if n not in REGISTRY]
+    if unknown or not names:
+        raise SystemExit(f"알 수 없는 전략 {unknown}. 사용 가능: {', '.join(list_strategies())}")
+    data, label = load_panel(args)
+    cfg = make_config(args, data)
+    params = parse_strategy_params(args.param, names)
+    try:
+        strategies = [get_strategy(n, **params[n]) for n in names]
+        with warnings.catch_warnings():  # 같은 내용을 아래에서 [경고]로 직접 출력한다
+            warnings.simplefilter("ignore", CloseOnlyWarning)
+            pr = run_portfolio(data, strategies, cfg, args.allocation, args.rebalance, args.vol_window)
+    except (ValueError, KeyError) as e:
+        raise SystemExit(str(e)) from e
+    bench = buy_and_hold(data, cfg)
+    fee_df = portfolio_fee_sensitivity(data, pr, cfg)
+    pname = f"portfolio[{args.allocation}/{args.rebalance}]"
+    notes = [("포트폴리오 성과는 수수료·슬리피지·보유비용을 모두 반영한 값입니다. "
+              "Buy & Hold는 비용 없는 종목 동일비중(매 바 리밸런싱) 기준입니다.")]
+    variant = ""
+    if pr.close_only_strategies:
+        names_ = ", ".join(pr.close_only_strategies)
+        variant = f"{names_}: 종가 채널 변형 (high/low 대신 종가 사용)"
+        warn = (f"{names_}은(는) high/low가 필요한 전략이지만 종가 패널로 실행되어 '종가 채널 변형'으로 동작합니다. "
+                "실제 고가/저가 기준 결과와 다릅니다.")
+        print(f"[경고] {warn}")
+        notes.append(warn)
+    print(f"\n[{label}] {pname}: {', '.join(str(s) for s in strategies)}")
+    print(f"sleeve {pr.shares.shape[1]}개, 배분 갱신 {len(pr.rebalance_dates)}회")
+    print_metrics(pr.result, bench, pname)
+    print("\n평균 sleeve 자본 비중 (상위 15):")
+    print(pr.shares.mean().sort_values(ascending=False).head(15).map("{:.1%}".format).to_string())
+    default_name = (f"portfolio_{args.source}_{len(data.columns)}sym_{args.interval}_"
+                    f"{args.allocation}_{args.rebalance}.html")
+    path = build_report(f"Portfolio · {label} · {args.allocation}/{args.rebalance}", pr.result, bench,
+                        {"데이터": f"{args.source} · {', '.join(data.columns)} · {args.interval}",
+                         "전략(sleeve)": ", ".join(str(s) for s in strategies),
+                         **({"입력 변형": variant} if variant else {}),
+                         "배분 / 리밸런싱": f"{args.allocation} / {args.rebalance} (변동성 창 {args.vol_window}바)",
+                         "수수료/슬리피지 (편도)": f"{cfg.fee_bps:g} bps / {cfg.slippage_bps:g} bps",
+                         "보유비용": f"연 {cfg.holding_cost_annual * 100:g}% ({cfg.holding_cost_side})",
+                         "체결 규칙": "바 t 종가 신호 → 바 t+1 수익부터 반영 (shift 1, 엔진)"},
+                        args.out or REPORT_DIR / default_name, pname, fee_df=fee_df, notes=notes)
+    print(f"\n리포트: {path}")
+    return path
+
+
 # ---------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
@@ -273,9 +372,7 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--no-cache", action="store_true")
     g.add_argument("--bars", type=int, default=2500, help="synthetic 바 개수")
     g.add_argument("--seed", type=int, default=42, help="synthetic 시드")
-    s = common.add_argument_group("전략/비용")
-    s.add_argument("--strategy", required=True, choices=list_strategies())
-    s.add_argument("--param", action="append", help="전략 파라미터 key=value (반복 가능)")
+    s = common.add_argument_group("비용")
     s.add_argument("--fee-bps", type=float)
     s.add_argument("--slippage-bps", type=float)
     s.add_argument("--holding-cost", type=float, help="연율 보유비용 (펀딩/대차), 예: 0.1")
@@ -284,11 +381,26 @@ def build_parser() -> argparse.ArgumentParser:
                    help="|포지션| 상한. max_leverage 파라미터가 있는 전략은 그 값을 우선 사용")
     s.add_argument("--out", help="리포트 경로 (기본: reports/...)")
 
+    single = argparse.ArgumentParser(add_help=False)  # 단일 전략 서브커맨드 전용 인자
+    t = single.add_argument_group("전략")
+    t.add_argument("--strategy", required=True, choices=list_strategies())
+    t.add_argument("--param", action="append", help="전략 파라미터 key=value (반복 가능)")
+
     p = argparse.ArgumentParser(description="quant-lab 백테스트/리서치 CLI")
     sub = p.add_subparsers(dest="command", required=True)
-    sub.add_parser("backtest", parents=[common], help="단일 파라미터 백테스트")
-    opt = sub.add_parser("optimize", parents=[common], help="그리드 서치 (인샘플)")
-    wfp = sub.add_parser("walkforward", parents=[common], help="워크포워드 검증")
+    sub.add_parser("backtest", parents=[common, single], help="단일 파라미터 백테스트")
+    opt = sub.add_parser("optimize", parents=[common, single], help="그리드 서치 (인샘플)")
+    wfp = sub.add_parser("walkforward", parents=[common, single], help="워크포워드 검증")
+    pf = sub.add_parser("portfolio", parents=[common], help="여러 종목 × 여러 전략 포트폴리오 백테스트")
+    pg = pf.add_argument_group("포트폴리오")
+    pg.add_argument("--strategies", required=True,
+                    help="콤마 구분 전략 이름 (단일 종목 전략은 종목마다 sleeve 생성). 예: sma_cross,ts_momentum")
+    pg.add_argument("--param", action="append",
+                    help="전략별 파라미터 '전략.키=값' (반복 가능). 예: sma_cross.fast=20")
+    pg.add_argument("--allocation", choices=list(ALLOCATIONS), default="equal",
+                    help="sleeve 자본 배분: equal(균등) / inv_vol(역변동성) / risk_parity(위험기여 동일)")
+    pg.add_argument("--rebalance", choices=list(REBALANCES), default="monthly", help="배분 갱신 주기")
+    pg.add_argument("--vol-window", type=int, default=60, help="inv_vol/risk_parity 변동성 추정 창 (바)")
     for sp in (opt, wfp):
         sp.add_argument("--grid", action="append", help="key=v1,v2,... (반복 가능). 생략 시 전략 기본 그리드")
         sp.add_argument("--constraint", help="파라미터 제약식, 예: 'fast < slow' (생략 시 전략 기본값)")
@@ -305,11 +417,12 @@ def main(argv: list[str] | None = None) -> Path:
     except AttributeError:
         pass
     args = build_parser().parse_args(argv)
-    if args.source == "binance" and args.binance_market == "spot":
+    if args.command != "portfolio" and args.source == "binance" and args.binance_market == "spot":
         p = parse_params(args.param, args.strategy)
         if p.get("allow_short"):
             print("[경고] 현물(spot)은 공매도가 불가능합니다. 숏 포지션은 비현실적 가정입니다.")
-    handler = {"backtest": cmd_backtest, "optimize": cmd_optimize, "walkforward": cmd_walkforward}
+    handler = {"backtest": cmd_backtest, "optimize": cmd_optimize, "walkforward": cmd_walkforward,
+               "portfolio": cmd_portfolio}
     return handler[args.command](args)
 
 
