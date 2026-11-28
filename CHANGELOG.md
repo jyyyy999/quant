@@ -48,7 +48,7 @@
 - **`scripts/data_report.py`**: `data/*.parquet`를 스캔해 종목·데이터셋별 기간, NaN, 크립토 고정 간격 대비
   빠진 봉 수, 일간 종가 수익률 ±50% 초과 이상치(4h는 일별 마지막 종가로 리샘플)를 표로 출력한다.
   읽기 실패 파일은 별도로 모아 보고한다.
-- 의존성: `pyyaml>=6.0` 추가. `quant/` 코드는 수정하지 않았다.
+- `quant/` 코드는 수정하지 않았다.
 - 테스트: 유니버스 스키마/내용, 작업 생성/중복 제거, 수집 성공·부분 실패·CLI, 리포트 통계·표·실패 처리.
   실제 네트워크 경로는 `tests/test_universe_fetch_network.py` (`@pytest.mark.network`, CI 제외).
 
