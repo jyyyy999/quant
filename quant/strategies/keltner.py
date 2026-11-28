@@ -4,15 +4,9 @@ from __future__ import annotations
 
 import pandas as pd
 
+from ..indicators import atr as wilder_atr
 from ..indicators import hold_state
 from .base import Strategy, register
-
-
-def _wilder_atr(df: pd.DataFrame, period: int) -> pd.Series:
-    """Wilder ATR. 바 t까지의 고가/저가/종가만 쓰는 인과적 지표."""
-    high, low, close = df["high"], df["low"], df["close"]
-    tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
-    return tr.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
 
 
 @register
@@ -36,7 +30,7 @@ class KeltnerBreakout(Strategy):
         c = df["close"]
         mid = c.ewm(span=int(self.p("period")), adjust=False,
                     min_periods=int(self.p("period"))).mean()
-        atr = _wilder_atr(df, int(self.p("atr_period")))
+        atr = wilder_atr(df, int(self.p("atr_period")))
         k = float(self.p("k"))
         upper, lower = mid + k * atr, mid - k * atr
         short = bool(self.p("allow_short"))

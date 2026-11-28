@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import numpy as np
 import pandas as pd
 
-from ..indicators import hold_state
+from ..indicators import hold_state, stochastic
 from .base import Strategy, register
 
 
@@ -31,12 +30,7 @@ class StochasticReversion(Strategy):
         return int(self.p("k_period")) + int(self.p("d_period")) - 2
 
     def generate(self, df: pd.DataFrame) -> pd.Series:
-        high, low, close = df["high"], df["low"], df["close"]
-        k_n, d_n = int(self.p("k_period")), int(self.p("d_period"))
-        lowest = low.rolling(k_n).min()
-        highest = high.rolling(k_n).max()
-        raw_k = 100.0 * (close - lowest) / (highest - lowest).replace(0, np.nan)
-        d = raw_k.rolling(d_n).mean()
+        _, d = stochastic(df, int(self.p("k_period")), int(self.p("d_period")))
         lo, hi, ex = float(self.p("lower")), float(self.p("upper")), float(self.p("exit_level"))
         short = bool(self.p("allow_short"))
         pos = hold_state((d < lo).to_numpy(), (d > ex).to_numpy(),

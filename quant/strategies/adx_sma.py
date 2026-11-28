@@ -5,27 +5,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from ..indicators import adx as wilder_adx
 from .base import Strategy, register
-
-
-def _wilder_adx(df: pd.DataFrame, period: int) -> pd.Series:
-    """Wilder ADX. 바 t까지의 고가/저가/종가만 쓰는 인과적 지표.
-
-    +DM/-DM/TR을 Wilder 평활(alpha=1/period, adjust=False)한 뒤 DX를 다시 평활한다.
-    DX는 period-1에서, ADX는 2*period-2에서 처음 유효하다.
-    """
-    high, low, close = df["high"], df["low"], df["close"]
-    up = high.diff()
-    down = -low.diff()
-    plus_dm = pd.Series(np.where((up > down) & (up > 0), up, 0.0), index=df.index)
-    minus_dm = pd.Series(np.where((down > up) & (down > 0), down, 0.0), index=df.index)
-    tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
-    alpha = 1.0 / period
-    atr = tr.ewm(alpha=alpha, adjust=False, min_periods=period).mean()
-    plus_di = 100.0 * plus_dm.ewm(alpha=alpha, adjust=False, min_periods=period).mean() / atr
-    minus_di = 100.0 * minus_dm.ewm(alpha=alpha, adjust=False, min_periods=period).mean() / atr
-    dx = 100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
-    return dx.ewm(alpha=alpha, adjust=False, min_periods=period).mean()
 
 
 @register
@@ -54,7 +35,7 @@ class ADXSMATrend(Strategy):
         fast_n, slow_n = int(self.p("fast")), int(self.p("slow"))
         fast_ma = c.rolling(fast_n).mean()
         slow_ma = c.rolling(slow_n).mean()
-        adx = _wilder_adx(df, int(self.p("adx_period")))
+        adx = wilder_adx(df, int(self.p("adx_period")))
         trending = adx > float(self.p("adx_threshold"))
         short_val = -1.0 if self.p("allow_short") else 0.0
         long_sig = (fast_ma > slow_ma) & trending

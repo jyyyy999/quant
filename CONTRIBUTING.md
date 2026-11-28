@@ -65,6 +65,8 @@ class MyStrategy(Strategy):
 - 버그 수정·동작 변경은 `CHANGELOG.md`에 기록한다.
 - 네트워크가 필요한 테스트는 `@pytest.mark.network` (또는 모듈 단위 `pytestmark`)로 표시한다. CI에서 제외된다.
 - 공개 API(`engine.py`/`metrics.py`의 `__all__`, `strategies/base.py`)를 바꾸면 PR 제목/설명에 명시하고 리뷰를 받는다.
+- **작업이 끝나면 테스트 통과를 확인한 뒤 커밋, 푸시, PR까지 진행한다.** (`ruff check .`와 `pytest -m "not network"`를 먼저 돌린다.)
+- **`pyproject.toml`의 버전은 수정하지 않는다.** 버전 올리기와 CHANGELOG의 릴리스 구간 정리는 릴리스 작업으로 명시된 경우에만 한다.
 
 ## 4. 금지 사항
 

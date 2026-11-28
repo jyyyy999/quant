@@ -1,7 +1,17 @@
 # CHANGELOG
 
-## Unreleased
+## 0.4.0 — 1단계: 전략·데이터·포트폴리오·ML 확장 (2026-11-28)
 
+(버전 0.3.0은 별도로 배포하지 않았고, 0.2.0 이후의 1단계 작업 전체가 0.4.0에 포함된다.)
+
+- **전략 5종 추가**: `macd`, `adx_sma`, `keltner`, `stochastic`, `dual_momentum` (각각 `quant/strategies/<name>.py`, 전용 테스트 포함).
+- **공유 지표 정리** (`quant/indicators.py`): 전략 파일에 중복돼 있던 Wilder ATR(`keltner`), ADX(`adx_sma`), 스토캐스틱(`stochastic`)을
+  `atr` / `adx` / `stochastic`(+ `true_range`)으로 옮겼다. **동작 변경 없음** — 이동 전 구현을 기준으로 한 비트 단위 동치 테스트
+  (`tests/test_indicators_shared.py`)와 전략 계약 테스트 통과. ADX는 내부에서 공유 `atr`를 재사용한다 (계산식 동일).
+- **실데이터 스모크 실행** (BTCUSDT 1d Binance 선물 / SPY 1d yfinance, 기본 비용: 크립토 4bps+1bps·보유비용 연 10%, 주식 1bps+1bps·보유비용 연 1%(숏만)):
+  `backtest`(sma_cross)·`ml`(ml_lgbm)·`portfolio`(sma_cross+ts_momentum+donchian, risk_parity/monthly) 각각 리포트 생성 성공.
+  `backtest`/`ml`은 `results.db` history에 기록됨을 확인. **`portfolio`는 아직 history에 기록되지 않는다** (`tracking.RUN_COMMANDS`에 없음, 후속 작업 필요).
+- **CONTRIBUTING.md**: 작업 종료 시 테스트 확인 → 커밋 → 푸시 → PR까지 진행, `pyproject.toml` 버전은 릴리스 작업이 아닌 한 수정하지 않는다는 규칙 추가.
 - **포트폴리오 백테스트 추가** (`quant/portfolio.py`, `python run.py portfolio`): 종가 패널 × 여러 전략을 균등/역변동성/리스크 패리티 배분과 일/주/월 리밸런싱으로 합쳐 엔진(비용 반영)에서 실행. high/low가 필요한 전략(donchian)은 종가 채널 변형으로 실행되며 경고/리포트에 표시.
 - **데이터 계층 개선** (`quant/data.py`): parquet 캐시(증분 갱신), `load_universe`, Binance 펀딩비 로더 추가.
 
