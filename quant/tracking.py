@@ -30,6 +30,16 @@ METRIC_COLUMNS = ("total_return", "cagr", "annual_vol", "sharpe", "sortino", "ma
                   "calmar", "exposure", "n_trades")
 SORT_KEYS = METRIC_COLUMNS + ("created_at",)
 
+RUN_COMMANDS = ("backtest", "optimize", "walkforward")
+# 행의 지표가 어떤 구간/가정인지 (optimize의 IS 지표를 OOS와 혼동하지 않도록 표시)
+BASIS = {
+    "backtest": "고정(전체기간)",
+    "optimize": "IS(인샘플 최적화)",
+    "walkforward": "OOS",
+}
+# 기본 조회에서는 선택 편향이 있는 optimize(인샘플) 행을 제외한다
+DEFAULT_HISTORY_COMMANDS = ("backtest", "walkforward")
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     id                   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -148,13 +158,24 @@ def record_run(rec: RunRecord, db_path: str | Path | None = None) -> int:
         return int(cur.lastrowid)
 
 
-def history(top: int = 20, sort: str = "sharpe", db_path: str | Path | None = None) -> pd.DataFrame:
-    """정렬 기준 내림차순 상위 top건. 결측 지표는 맨 뒤로 간다."""
+def history(top: int = 20, sort: str = "sharpe", commands: tuple[str, ...] = DEFAULT_HISTORY_COMMANDS,
+            db_path: str | Path | None = None) -> pd.DataFrame:
+    """commands에 해당하는 실행 중 정렬 기준 내림차순 상위 top건. 결측 지표는 맨 뒤로 간다.
+
+    basis 컬럼으로 각 행이 고정/IS/OOS 중 무엇인지 표시한다.
+    """
     if sort not in SORT_KEYS:
         raise ValueError(f"지원하지 않는 정렬 키: {sort} (가능: {', '.join(SORT_KEYS)})")
     if top < 1:
         raise ValueError("--top은 1 이상이어야 합니다")
-    sql = (f"SELECT * FROM runs ORDER BY {sort} DESC NULLS LAST, id DESC LIMIT ?")
+    bad = [c for c in commands if c not in RUN_COMMANDS]
+    if not commands or bad:
+        raise ValueError(f"지원하지 않는 command: {bad or commands} (가능: {', '.join(RUN_COMMANDS)})")
+    marks = ", ".join("?" for _ in commands)
+    sql = f"SELECT * FROM runs WHERE command IN ({marks}) ORDER BY {sort} DESC NULLS LAST, id DESC LIMIT ?"
     with closing(_connect(db_path)) as conn:
-        rows = conn.execute(sql, (top,)).fetchall()
-    return pd.DataFrame([dict(r) for r in rows])
+        rows = conn.execute(sql, (*commands, top)).fetchall()
+    df = pd.DataFrame([dict(r) for r in rows])
+    if not df.empty:
+        df.insert(df.columns.get_loc("command") + 1, "basis", df["command"].map(BASIS))
+    return df

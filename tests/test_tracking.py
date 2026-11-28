@@ -45,7 +45,7 @@ def test_record_and_history_roundtrip(tmp_path):
 def test_grid_is_stored_for_optimize(tmp_path):
     db = tmp_path / "t.db"
     record_run(_rec(command="optimize", grid={"fast": [10, 20], "slow": [50, 100]}), db_path=db)
-    row = history(db_path=db).iloc[0]
+    row = history(commands=("optimize",), db_path=db).iloc[0]
     assert row["grid_json"] is not None and '"fast": [10, 20]' in row["grid_json"]
 
 
@@ -100,7 +100,7 @@ def test_cli_backtest_optimize_walkforward_then_history(tmp_path, monkeypatch, c
     run.main(["walkforward", *common, "--grid", "fast=10,20", "--grid", "slow=50,100",
               "--train", "200", "--test", "100", "--out", str(tmp_path / "wf.html")])
 
-    df = history(top=10, sort="sharpe", db_path=db)
+    df = history(top=10, sort="sharpe", commands=("backtest", "optimize", "walkforward"), db_path=db)
     assert sorted(df["command"]) == ["backtest", "optimize", "walkforward"]
     assert set(df["source"]) == {"synthetic"}
     assert set(df["report_path"].str.endswith(".html")) == {True}
@@ -115,10 +115,74 @@ def test_cli_backtest_optimize_walkforward_then_history(tmp_path, monkeypatch, c
     assert "sharpe" in out
 
 
+def test_default_history_excludes_insample_optimize(tmp_path):
+    db = tmp_path / "t.db"
+    record_run(_rec(command="optimize", sharpe=3.0), db_path=db)  # 인샘플 최고값: 기본 조회에서 빠져야 함
+    record_run(_rec(command="backtest", sharpe=0.5), db_path=db)
+    record_run(_rec(command="walkforward", sharpe=1.0), db_path=db)
+    df = history(top=10, sort="sharpe", db_path=db)
+    assert list(df["command"]) == ["walkforward", "backtest"]
+    assert "optimize" not in set(df["command"])
+
+
+def test_history_basis_column_marks_is_vs_oos(tmp_path):
+    db = tmp_path / "t.db"
+    record_run(_rec(command="optimize", sharpe=2.0), db_path=db)
+    record_run(_rec(command="walkforward", sharpe=1.0), db_path=db)
+    record_run(_rec(command="backtest", sharpe=0.5), db_path=db)
+    df = history(top=10, sort="sharpe", commands=tuple(tracking.RUN_COMMANDS), db_path=db)
+    basis = dict(zip(df["command"], df["basis"]))
+    assert basis["optimize"] == "IS(인샘플 최적화)"
+    assert basis["walkforward"] == "OOS"
+    assert basis["backtest"] == "고정(전체기간)"
+    assert list(df.columns).index("basis") == list(df.columns).index("command") + 1
+
+
+def test_history_explicit_optimize_only(tmp_path):
+    db = tmp_path / "t.db"
+    record_run(_rec(command="optimize", sharpe=2.0), db_path=db)
+    record_run(_rec(command="backtest", sharpe=9.0), db_path=db)
+    df = history(top=10, sort="sharpe", commands=("optimize",), db_path=db)
+    assert list(df["command"]) == ["optimize"]
+
+
+def test_history_rejects_unknown_or_empty_command(tmp_path):
+    db = tmp_path / "t.db"
+    record_run(_rec(), db_path=db)
+    with pytest.raises(ValueError):
+        history(commands=("bogus",), db_path=db)
+    with pytest.raises(ValueError):
+        history(commands=(), db_path=db)
+
+
+def test_cli_history_default_hides_optimize_and_explicit_warns(tmp_path, monkeypatch, capsys):
+    db = tmp_path / "cli.db"
+    monkeypatch.setenv(DB_ENV_VAR, str(db))
+    record_run(_rec(command="optimize", sharpe=3.0))
+    record_run(_rec(command="backtest", sharpe=0.5))
+
+    run.main(["history", "--top", "20", "--sort", "sharpe"])
+    out = capsys.readouterr().out
+    assert "optimize" not in out
+    assert "[주의]" not in out
+
+    run.main(["history", "--command", "backtest,optimize"])
+    out = capsys.readouterr().out
+    assert "optimize" in out
+    assert "IS(인샘플 최적화)" in out
+    assert "[주의]" in out
+
+
+def test_cli_history_rejects_unknown_command(tmp_path, monkeypatch):
+    monkeypatch.setenv(DB_ENV_VAR, str(tmp_path / "x.db"))
+    with pytest.raises(SystemExit):
+        run.main(["history", "--command", "live_trade"])
+
+
 def test_cli_history_empty_db(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv(DB_ENV_VAR, str(tmp_path / "empty.db"))
     run.main(["history"])
-    assert "저장된 실행 이력이 없습니다" in capsys.readouterr().out
+    assert "조건에 맞는 실행 이력이 없습니다" in capsys.readouterr().out
 
 
 def test_history_cli_rejects_unknown_sort(tmp_path, monkeypatch):

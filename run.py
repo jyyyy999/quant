@@ -390,15 +390,22 @@ def cmd_portfolio(args: argparse.Namespace) -> Path:
 
 
 def cmd_history(args: argparse.Namespace) -> None:
-    df = history(top=args.top, sort=args.sort)
+    commands = tuple(c.strip() for c in args.run_commands.split(",") if c.strip())
+    try:
+        df = history(top=args.top, sort=args.sort, commands=commands)
+    except ValueError as e:
+        raise SystemExit(str(e)) from e
     if df.empty:
-        print("저장된 실행 이력이 없습니다 (results.db).")
+        print("조건에 맞는 실행 이력이 없습니다 (results.db).")
         return
-    cols = ["id", "created_at", "command", "strategy", "symbol", "interval", "start_date", "end_date",
+    cols = ["id", "created_at", "command", "basis", "strategy", "symbol", "interval", "start_date", "end_date",
             "params_json", "fee_bps", "slippage_bps", "total_return", "cagr", "sharpe", "max_drawdown",
             "n_trades", "report_path"]
-    print(f"\n실행 이력 상위 {len(df)}건 (정렬: {args.sort} 내림차순)")
+    print(f"\n실행 이력 상위 {len(df)}건 (정렬: {args.sort} 내림차순, command: {','.join(commands)})")
     print(df[cols].to_string(index=False, float_format=lambda v: f"{v:.4g}"))
+    if "optimize" in commands:
+        print("\n[주의] optimize 행은 그리드에서 고른 인샘플 최고 결과입니다 (선택 편향으로 과대평가됨). "
+              "기대 성과로 보고하지 말고 walkforward(OOS) 결과와 함께 보세요.")
 
 
 # ---------------------------------------------------------------------------
@@ -458,6 +465,10 @@ def build_parser() -> argparse.ArgumentParser:
     hp = sub.add_parser("history", help="저장된 실행 이력 조회 (results.db)")
     hp.add_argument("--top", type=int, default=20, help="상위 N건")
     hp.add_argument("--sort", default="sharpe", choices=SORT_KEYS, help="정렬 키 (내림차순)")
+    # dest를 따로 둔다: 기본 dest "command"는 서브커맨드 이름(args.command)과 충돌한다
+    hp.add_argument("--command", dest="run_commands", default="backtest,walkforward",
+                    help="포함할 실행 종류, 콤마 구분 (backtest, optimize, walkforward). "
+                         "기본은 인샘플 optimize 제외")
     return p
 
 

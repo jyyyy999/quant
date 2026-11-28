@@ -9,8 +9,10 @@
   전략·파라미터·데이터 소스·종목·구간·비용 가정(수수료/슬리피지/보유비용)·주요 지표·리포트 경로를
   `results.db`(SQLite, 저장소 루트, `.gitignore` 대상)에 한 행씩 기록. 경로는 `QUANT_RESULTS_DB` 환경변수로 바꿀 수 있다.
   - optimize는 선택된 파라미터의 **인샘플** 지표, walkforward는 **OOS** 지표가 저장된다 (`command` 컬럼으로 구분).
-- **`python run.py history --top N --sort KEY`**: 저장된 이력을 KEY 내림차순으로 상위 N건 출력
+- **`python run.py history --top N --sort KEY [--command backtest,walkforward]`**: 저장된 이력을 KEY 내림차순으로 상위 N건 출력
   (KEY: total_return, cagr, annual_vol, sharpe, sortino, max_drawdown, calmar, exposure, n_trades, created_at).
+  - 기본 조회는 인샘플 optimize 행을 제외합니다 (`--command`에 optimize를 명시하면 포함되고 경고가 출력됨).
+  - `basis` 컬럼으로 고정(전체기간)/IS/OOS를 구분합니다.
 - 테스트: `tests/test_tracking.py` (임시 DB 사용).
 
 ## 0.2.0 — 0단계: 엔진 검증 & 인터페이스 고정 (2026-11-28)
