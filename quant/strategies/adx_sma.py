@@ -46,8 +46,8 @@ class ADXSMATrend(Strategy):
 
     @property
     def warmup_bars(self) -> int:
-        # slow SMA는 slow-1, ADX는 2*adx_period-2에서 처음 유효 → 둘 중 늦은 쪽 - 1
-        return max(int(self.p("slow")), 2 * int(self.p("adx_period"))) - 1
+        # slow SMA는 slow-1, ADX는 2*adx_period-2에서 처음 유효 → 둘 중 늦은 바
+        return max(int(self.p("slow")) - 1, 2 * int(self.p("adx_period")) - 2)
 
     def generate(self, df: pd.DataFrame) -> pd.Series:
         c = df["close"]
