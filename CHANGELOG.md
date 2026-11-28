@@ -4,6 +4,13 @@
 
 - `quant.research.robustness`에 DSR, CSCV 기반 PBO, Sharpe 신뢰구간, 거래 순서 셔플, 국면별 성과 지표를 추가했다.
   `quant.research`를 패키지로 전환했으며 기존 리서치 함수는 같은 경로에서 import할 수 있다.
+- **리서치 매트릭스 실행기 추가** (`quant/research/matrix.py`, `python run.py research --config research/configs/example.yaml`):
+  YAML 설정(유니버스 파일, 전략·param_grid, interval 목록, train/test 일수, 비용)으로 전략 × 종목 × 봉간격 전체 조합에
+  워크포워드(sharpe 기준 파라미터 선택)를 `multiprocessing`(spawn)으로 병렬 실행한다. 실패한 조합은 건너뛰고 `errors.json`에 기록.
+  - 결과: `research/results/<run_id>/matrix.parquet` (고정 스키마 `MATRIX_COLUMNS`), 조합별 OOS 순수익률 parquet, 설정 사본.
+    각 성공 조합은 `results.db`에 `walkforward` 행으로 기록(`params.matrix_run_id`).
+  - 비용(fee/slippage/holding)은 설정에 명시해야 하며, 0비용은 `allow_zero_cost: true` 없이는 거부한다.
+- 의존성 `pyyaml>=6.0` 추가, `research/results/`는 `.gitignore` 대상.
 
 ### 엔진: 펀딩비 시계열 반영 (공개 API 변경 — 리뷰 필수)
 - **`run_backtest(prices, target, config=None, funding=None)`**: `funding: pd.Series | None` 인자 추가.
