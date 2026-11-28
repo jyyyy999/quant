@@ -1,7 +1,8 @@
 """quant-lab CLI: backtest / optimize / walkforward (리서치 전용, 주문 기능 없음).
 
 예)
-  python run.py backtest --source binance --symbol BTCUSDT --interval 4h --strategy sma_cross --param fast=20 --param slow=100 --fee-bps 4
+  python run.py backtest --source binance --symbol BTCUSDT --interval 4h --strategy sma_cross
+      --param fast=20 --param slow=100 --fee-bps 4
   python run.py optimize --source yfinance --symbol SPY --strategy donchian --grid entry=20,55,100 --grid exit=10,20
   python run.py walkforward --source binance --symbol SOLUSDT --strategy ts_momentum --train 730 --test 180
 """
@@ -19,8 +20,15 @@ from quant import data as qd
 from quant.engine import BacktestConfig, buy_and_hold, infer_periods_per_year
 from quant.metrics import compare_table, format_table
 from quant.report import REPORT_DIR, build_report
-from quant.research import (best_params, fee_sensitivity, grid_search, oos_fee_sensitivity,
-                            prices_of, run_strategy, walk_forward)
+from quant.research import (
+    best_params,
+    fee_sensitivity,
+    grid_search,
+    oos_fee_sensitivity,
+    prices_of,
+    run_strategy,
+    walk_forward,
+)
 from quant.strategies import REGISTRY, get_strategy, list_strategies
 
 DEFAULT_XSEC_UNIVERSE = ["XLK", "XLF", "XLE", "XLV", "XLI", "XLY", "XLP", "XLU", "XLB"]
@@ -192,9 +200,9 @@ def cmd_optimize(args: argparse.Namespace) -> Path:
     strat_cls = REGISTRY[args.strategy]
     data, label = load_data(args, strat_cls.multi_asset)
     cfg = make_config(args, data)
-    grid = parse_grid(args.grid, args.strategy) or dict(strat_cls.default_grid)
+    grid = parse_grid(args.grid, args.strategy) or dict(strat_cls.param_grid)
     base = parse_params(args.param, args.strategy)
-    constraint = args.constraint if args.constraint is not None else strat_cls.default_constraint
+    constraint = args.constraint if args.constraint is not None else strat_cls.param_constraint
     gs = grid_search(data, args.strategy, grid, cfg, constraint, base, sort_by=args.metric)
     chosen = best_params(gs, list(grid), args.metric)
     strategy = get_strategy(args.strategy, **{**base, **chosen})
@@ -222,9 +230,9 @@ def cmd_walkforward(args: argparse.Namespace) -> Path:
     strat_cls = REGISTRY[args.strategy]
     data, label = load_data(args, strat_cls.multi_asset)
     cfg = make_config(args, data)
-    grid = parse_grid(args.grid, args.strategy) or dict(strat_cls.default_grid)
+    grid = parse_grid(args.grid, args.strategy) or dict(strat_cls.param_grid)
     base = parse_params(args.param, args.strategy)
-    constraint = args.constraint if args.constraint is not None else strat_cls.default_constraint
+    constraint = args.constraint if args.constraint is not None else strat_cls.param_constraint
     wf = walk_forward(data, args.strategy, grid, cfg, args.train, args.test, constraint, base, args.metric)
     fee_df = oos_fee_sensitivity(wf, cfg)
     w = wf.windows

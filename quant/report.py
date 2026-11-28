@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import html
 import io
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -60,7 +60,7 @@ def plot_equity(strat: BacktestResult, bench: BacktestResult, label: str) -> str
     ax.set_yscale("log")
     ax.set_title("Equity curve (log scale, start = 1.0)")
     ax.legend(loc="upper left")
-    for eq, col in ((strat.equity, C_STRAT), (bench.equity, C_BENCH)):  # 끝값 직접 라벨
+    for eq in (strat.equity, bench.equity):  # 끝값 직접 라벨
         ax.annotate(f"{eq.iloc[-1]:.2f}x", (eq.index[-1], eq.iloc[-1]), xytext=(4, 0),
                     textcoords="offset points", color=INK, fontsize=8, va="center")
     return _fig_to_b64(fig)
@@ -259,7 +259,7 @@ def build_report(
     period = f"{strat.returns.index[0]:%Y-%m-%d} ~ {strat.returns.index[-1]:%Y-%m-%d}"
     parts.append(f"<h1>{html.escape(title)}</h1><div class='sub'>기간 {period} · "
                  f"바 {len(strat.returns):,}개 · 연율화 계수 {strat.periods_per_year:.1f} · "
-                 f"생성 {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC</div>")
+                 f"생성 {datetime.now(UTC):%Y-%m-%d %H:%M} UTC</div>")
     for n in notes or []:
         parts.append(f"<div class='warn'>{html.escape(n)}</div>")
 

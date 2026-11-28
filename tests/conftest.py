@@ -1,12 +1,7 @@
-import sys
-from pathlib import Path
-
 import pandas as pd
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from quant.data import closes_panel, generate_synthetic, generate_synthetic_universe  # noqa: E402
+from quant.data import closes_panel, generate_synthetic, generate_synthetic_universe
 
 
 @pytest.fixture

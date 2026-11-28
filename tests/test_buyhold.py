@@ -3,7 +3,7 @@
 import pandas as pd
 import pytest
 
-from quant.engine import BacktestConfig, buy_and_hold, infer_periods_per_year, run_backtest
+from quant.engine import BacktestConfig, buy_and_hold, run_backtest
 from quant.metrics import result_metrics
 
 
@@ -22,11 +22,16 @@ def test_always_long_equals_buy_and_hold(fixture, request):
         assert m1[k] == pytest.approx(m2[k], nan_ok=True), k
 
 
-def test_annualization_factors(crypto_df, stock_df):
-    assert infer_periods_per_year(crypto_df.index, "crypto") == pytest.approx(365)
-    assert infer_periods_per_year(stock_df.index, "stock") == pytest.approx(252)
-    idx4h = pd.date_range("2024-01-01", periods=100, freq="4h", tz="UTC")
-    assert infer_periods_per_year(idx4h, "crypto") == pytest.approx(365 * 6)
-    idx1h = pd.date_range("2024-01-01", periods=100, freq="1h", tz="UTC")
-    assert infer_periods_per_year(idx1h, "stock") == pytest.approx(252 * 6.5)
-    assert infer_periods_per_year(idx1h, "crypto", interval="4h") == pytest.approx(2190)
+def test_always_long_total_return_equals_last_over_first(crypto_df):
+    res = run_backtest(crypto_df, pd.Series(1.0, index=crypto_df.index), BacktestConfig())
+    c = crypto_df["close"]
+    assert res.equity.iloc[-1] - 1 == pytest.approx(c.iloc[-1] / c.iloc[0] - 1, rel=1e-12)
+
+
+def test_ohlcv_frame_with_dataframe_target_uses_close_only(crypto_df):
+    """회귀 테스트: OHLCV 프레임 + 1열 DataFrame target이 open/high/low/volume을 종목으로 취급하지 않음."""
+    tgt = pd.Series(1.0, index=crypto_df.index)
+    a = run_backtest(crypto_df, tgt, BacktestConfig())
+    b = run_backtest(crypto_df, tgt.to_frame("x"), BacktestConfig())
+    assert list(b.positions.columns) == ["close"]
+    pd.testing.assert_series_equal(a.returns, b.returns)

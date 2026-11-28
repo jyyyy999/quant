@@ -20,17 +20,23 @@ Python 3.10 이상을 권장합니다 (3.12에서 테스트됨).
 
 ```
 quant/
-  data.py        데이터 로더 (Binance 선물/현물, yfinance, CSV, 합성 데이터) + CSV 캐시
-  engine.py      벡터화 백테스트 엔진 (shift(1) 체결, 수수료·슬리피지·보유비용, 거래 목록)
-  metrics.py     성과 지표 (CAGR, Sharpe, Sortino, MDD, Calmar, 승률, PF ...)
-  strategies.py  전략 베이스 클래스 + 이름 기반 레지스트리 + 기본 전략 6종
-  research.py    그리드 서치, 워크포워드, 비용 민감도
-  report.py      단일 HTML 리포트 (이미지 base64 내장)
-run.py           CLI (backtest / optimize / walkforward)
-tests/           pytest (룩어헤드, 비용, B&H 일치, 전략 실행)
-data/            다운로드 캐시 (git 제외)
-reports/         생성된 리포트
+  data.py          데이터 로더 (Binance 선물/현물, yfinance, CSV, 합성 데이터) + CSV 캐시
+  engine.py        벡터화 백테스트 엔진 (shift(1) 체결, 수수료·슬리피지·보유비용, 거래 목록)  ⚠️ 공개 API
+  metrics.py       성과 지표 (CAGR, Sharpe, Sortino, MDD, Calmar, 승률, PF ...)              ⚠️ 공개 API
+  indicators.py    전략 공유 지표 (RSI, 상태기계)
+  strategies/
+    base.py        Strategy 인터페이스 + @register + 레지스트리                              ⚠️ 공개 API
+    __init__.py    폴더 내 전략 모듈 자동 import (pkgutil)
+    sma_cross.py, donchian.py, rsi_reversion.py, bollinger.py, ts_momentum.py, xsec_momentum.py
+  research.py      그리드 서치, 워크포워드, 비용 민감도
+  report.py        단일 HTML 리포트 (이미지 base64 내장)
+run.py             CLI (backtest / optimize / walkforward)
+tests/             pytest (계약, 룩어헤드, 비용, 연율화, 공개 API, 실제 데이터[network])
+data/              다운로드 캐시 (git 제외)
+reports/           생성된 리포트
 ```
+
+병렬 작업 규칙은 [CONTRIBUTING.md](CONTRIBUTING.md), 변경 이력과 엔진 검증 결과는 [CHANGELOG.md](CHANGELOG.md) 참고.
 
 ## 사용법
 
@@ -85,18 +91,19 @@ python run.py backtest --source yfinance --strategy xsec_momentum --symbols XLK,
 - 전략은 바 t **종가까지**의 정보로 목표 포지션 `target[t]`를 낸다.
 - 엔진이 `position = target.shift(1)` 처리 → 바 t 종가에 체결, **바 t+1 수익부터** 반영.
 - 전략 코드는 인과적 연산(rolling, ewm(adjust=False), 순차 상태기계)만 사용한다.
-- `tests/test_lookahead.py`가 다음을 검증한다:
+- `tests/test_strategies_contract.py`(모든 등록 전략에 자동 적용)와 `tests/test_lookahead.py`(엔진)가 다음을 검증한다:
   - 바 k 이후 가격을 (위/아래로) 바꿔도 바 k까지의 포지션·수익률·자산곡선이 동일
   - 데이터를 여러 지점에서 잘라도 그 지점까지의 신호가 동일
   - 엔진 단위: `target[t]` 변경은 `t+1` 이후 수익률에만 영향
-  - 테스트 자체의 검출력 확인: 일부러 `shift(-1)`로 미래를 엿보는 전략을 넣으면 위 테스트가 실패함을 개발 중 확인
+  - 테스트 자체의 검출력 확인: `shift(-1)`·전체 표본 z-score를 쓰는 누수 전략을 검사가 잡아내는지 자동 테스트
 
 ### 비용
 - 거래비용 = 회전율 `|Δposition|` × (수수료 + 슬리피지). 0→1→0 왕복은 정확히 2×(수수료+슬리피지) (테스트로 검증).
 - 보유비용 = 연율 / 연간 바 수 × |포지션| (방향 선택 가능).
 
 ### 연율화
-- 크립토 365일(24/7), 주식 252거래일(장중 바는 하루 6.5시간). 바 간격에서 자동 계산.
+- 크립토 365일(24/7): 1h=8760, 4h=2190, 1d=365. 주식 일봉 252.
+- 주식 장중은 252 × 실제 거래일당 바 수 (yfinance 1h는 하루 7개 → 1764). 바 간격/인덱스에서 자동 계산.
 
 ### 단순화 가정 (결과 해석 시 유의)
 - 체결가 = 신호 바 종가 + 슬리피지. 시장 충격, 부분 체결, 호가 공백, 강제청산, 세금은 미반영.
@@ -120,22 +127,35 @@ python run.py backtest --source yfinance --strategy xsec_momentum --symbols XLK,
 
 ### 새 전략 추가
 
+`quant/strategies/<name>.py` **파일 하나만** 추가하면 된다. `__init__.py`가 자동으로 import 하므로 다른 파일은 수정하지 않는다.
+
 ```python
-from quant.strategies import Strategy, register
+from __future__ import annotations
+
+import pandas as pd
+
+from .base import Strategy, register
+
 
 @register
 class MyStrategy(Strategy):
     name = "my_strategy"
     default_params = {"window": 20}
-    default_grid = {"window": [10, 20, 50]}      # optimize/walkforward 기본 그리드
-    default_constraint = None                    # 예: "fast < slow"
+    param_grid = {"window": [10, 20, 50]}        # 선택: optimize/walkforward 기본 그리드
+    param_constraint = None                      # 선택: 예 "fast < slow"
 
-    def generate(self, df):
+    @property
+    def warmup_bars(self) -> int:                # 처음 몇 바는 이력 부족으로 0
+        return int(self.p("window")) - 1
+
+    def generate(self, df: pd.DataFrame) -> pd.Series:
         # 바 t 종가까지의 정보만 사용! shift(1)은 엔진이 한다.
-        return (df["close"] > df["close"].rolling(self.p("window")).mean()).astype(float)
+        ma = df["close"].rolling(int(self.p("window"))).mean()
+        return (df["close"] > ma).astype(float).where(ma.notna(), 0.0)
 ```
 
-등록 즉시 CLI `--strategy my_strategy`와 룩어헤드 테스트(`tests/test_lookahead.py`의 파라미터화)에 자동 포함됩니다.
+추가 즉시 CLI `--strategy my_strategy`에서 쓸 수 있고, `tests/test_strategies_contract.py`가 자동으로
+인덱스·NaN·값 범위·워밍업·룩어헤드(랜덤 미래 가격 교란/절단)·엔진 실행을 검사한다. 자세한 계약은 `quant/strategies/base.py`.
 
 ## 리서치 도구
 
@@ -168,10 +188,14 @@ class MyStrategy(Strategy):
 
 두 예시 모두 비용 차감 후 Sharpe·CAGR이 Buy & Hold보다 낮았고, 대신 노출도·변동성·MDD가 작았습니다.
 
-## 테스트
+## 테스트 / 린트
 
 ```bash
-python -m pytest -q
+pip install -r requirements-dev.txt
+ruff check .
+python -m pytest -q                    # 전체 (실제 데이터 검증 포함, 네트워크 또는 data/ 캐시 필요)
+python -m pytest -q -m "not network"   # CI와 동일: 합성 데이터만, 오프라인
 ```
 
-네트워크 없이 합성 데이터만으로 실행됩니다.
+네트워크가 필요한 테스트는 `@pytest.mark.network`로 표시되어 있고, 다운로드가 안 되면 skip 된다.
+CI(`.github/workflows/ci.yml`)는 Python 3.11/3.12에서 ruff와 `pytest -m "not network"`를 실행한다.

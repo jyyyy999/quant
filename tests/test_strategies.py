@@ -8,8 +8,7 @@ import run as cli
 from quant.data import generate_synthetic, load_csv
 from quant.engine import BacktestConfig, buy_and_hold
 from quant.report import DISCLAIMER, build_report
-from quant.research import (fee_sensitivity, grid_search, oos_fee_sensitivity, prices_of,
-                            run_strategy, walk_forward)
+from quant.research import fee_sensitivity, grid_search, oos_fee_sensitivity, prices_of, run_strategy, walk_forward
 from quant.strategies import REGISTRY, Strategy, get_strategy, register
 
 CFG = BacktestConfig(fee_bps=4, slippage_bps=1, holding_cost_annual=0.1)

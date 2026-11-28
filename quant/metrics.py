@@ -1,4 +1,21 @@
-"""성과 지표. 무위험이자율은 0으로 가정한다."""
+"""성과 지표. 무위험이자율은 0으로 가정한다.
+
+⚠️ 공개 API — __all__ 의 함수 시그니처, 지표 키 이름(METRIC_LABELS의 키)과 정의 변경 시 리뷰 필수.
+   research/report/CLI/테스트가 지표 키(sharpe, cagr, max_drawdown ...)에 의존한다.
+   tests/test_public_api.py 가 시그니처와 키 목록을 고정한다.
+
+지표 정의
+- total_return : 최종 자산 / 1 − 1
+- cagr         : 달력 기간(첫 바~마지막 바, 365.25일/년) 기준 연복리
+- annual_vol   : 바 수익률 표준편차(ddof=1) × √periods_per_year
+- sharpe       : 평균 / 표준편차 × √periods_per_year (무위험이자율 0)
+- sortino      : 평균 / 하방편차(√mean(min(r,0)²)) × √periods_per_year
+- max_drawdown : 고점 대비 최대 하락률 (음수)
+- mdd_duration_days : 직전 고점을 회복하지 못한 최장 기간 (달력 일, 미회복 구간 포함)
+- calmar       : cagr / |max_drawdown|
+- exposure     : 포지션이 0이 아닌 바의 비율
+- n_trades / win_rate / profit_factor / avg_trade_return : 거래 목록 기준 (단위 노출 수익률)
+"""
 
 from __future__ import annotations
 
@@ -6,6 +23,9 @@ import numpy as np
 import pandas as pd
 
 from .engine import BacktestResult
+
+__all__ = ["METRIC_LABELS", "PCT_METRICS", "drawdown", "max_drawdown_duration", "compute_metrics",
+           "result_metrics", "compare_table", "format_metric", "format_table"]
 
 METRIC_LABELS = {
     "total_return": "총수익률",
@@ -51,6 +71,10 @@ def max_drawdown_duration(equity: pd.Series) -> tuple[int, float]:
 def compute_metrics(returns: pd.Series, periods_per_year: float,
                     positions: pd.DataFrame | pd.Series | None = None,
                     trades: pd.DataFrame | None = None) -> dict[str, float]:
+    """수익률 시계열(+선택: 포지션, 거래 목록)로 지표 dict를 만든다. 키는 METRIC_LABELS의 키와 같다.
+
+    ⚠️ 공개 API — 변경 시 리뷰 필수.
+    """
     r = returns.fillna(0.0)
     equity = (1.0 + r).cumprod()
     n = len(r)
@@ -93,17 +117,19 @@ def compute_metrics(returns: pd.Series, periods_per_year: float,
 
 
 def result_metrics(res: BacktestResult) -> dict[str, float]:
+    """BacktestResult → 지표 dict. ⚠️ 공개 API — 변경 시 리뷰 필수."""
     return compute_metrics(res.returns, res.periods_per_year, res.positions, res.trades)
 
 
 def compare_table(strategy: BacktestResult, benchmark: BacktestResult,
                   names: tuple[str, str] = ("Strategy", "Buy & Hold")) -> pd.DataFrame:
-    """전략 vs B&H 지표를 나란히 놓은 표 (행=지표)."""
+    """전략 vs B&H 지표를 나란히 놓은 표 (행=지표 키, 열=names). ⚠️ 공개 API — 변경 시 리뷰 필수."""
     df = pd.DataFrame({names[0]: result_metrics(strategy), names[1]: result_metrics(benchmark)})
     return df
 
 
 def format_metric(key: str, value: float) -> str:
+    """지표 하나를 표시용 문자열로 (퍼센트/정수/소수 2자리)."""
     if value is None or (isinstance(value, float) and np.isnan(value)):
         return "-"
     if isinstance(value, float) and np.isinf(value):

@@ -16,6 +16,12 @@ target[t] 이후 값이 과거 수익률에 영향을 줄 수 없다. (tests/tes
 단순화 가정 (README에도 명시)
 - 목표 비중이 변하지 않으면 거래가 없다고 본다 (가격 드리프트로 인한 비중 변화의 리밸런싱 비용 무시).
 - 체결가는 신호 바의 종가 + 슬리피지(bps). 시장 충격, 부분 체결, 강제청산은 모델링하지 않는다.
+- 거래비용은 해당 바 수익률에서 가산적으로 차감한다: net[t] = pos[t]·r[t] − 비용[t] − 보유비용[t].
+  따라서 Σ거래비용 = Σ회전율 × 편도비용 이 정확히 성립하고, 복리 자산곡선에서의 비용 효과는
+  (1 − 편도비용)^회전율 과 2차 항(비용×수익률) 차이만 난다.
+
+⚠️ 공개 API — 아래 __all__ 의 시그니처/의미 변경 시 리뷰 필수.
+   다른 모듈(research, report, 전략, 테스트)이 모두 의존한다. tests/test_public_api.py 가 시그니처를 고정한다.
 """
 
 from __future__ import annotations
@@ -27,17 +33,23 @@ import pandas as pd
 
 from .data import interval_to_timedelta
 
+__all__ = ["BacktestConfig", "BacktestResult", "run_backtest", "buy_and_hold",
+           "infer_periods_per_year", "extract_trades", "DAYS_PER_YEAR"]
+
 DAYS_PER_YEAR = {"crypto": 365.0, "stock": 252.0}
 STOCK_HOURS_PER_DAY = 6.5
 
 
 def infer_periods_per_year(index: pd.DatetimeIndex, market: str = "crypto",
                            interval: str | None = None) -> float:
-    """연율화 계수(연간 바 개수)를 바 간격에서 자동 계산한다.
+    """연율화 계수(연간 바 개수)를 계산한다. ⚠️ 공개 API — 변경 시 리뷰 필수.
 
-    - 크립토: 365일 × 24시간 (24/7 시장)
-    - 주식  : 252거래일, 장중 바는 하루 6.5시간 기준
+    - 크립토: 365일 × (하루 바 수)  — 24/7 시장. 1h=8760, 4h=2190, 1d=365
+    - 주식 일봉: 252
+    - 주식 장중: 252 × (실제 거래일당 바 수의 중앙값). 인덱스가 2거래일 미만이면 6.5시간 / 바 간격.
+      (예: yfinance 1h 바는 09:30~15:30 시작 7개/일 → 1764. 6.5h/1h=1638로 계산하면 약 7% 과소)
     - 주봉 이상: 달력 기준 365.25일 / 바 간격
+    interval이 주어지면 바 간격은 interval 문자열을 따르고, 없으면 인덱스 간격의 중앙값을 쓴다.
     """
     if interval:
         step = interval_to_timedelta(interval)
@@ -52,12 +64,19 @@ def infer_periods_per_year(index: pd.DatetimeIndex, market: str = "crypto",
     if market == "stock":
         if days >= 1:  # 일봉(주말 제외 → 중앙값 1일)
             return 252.0 / round(days)
+        # 장중: 실제 거래일당 바 수를 센다 (정규장 6.5시간이 바 간격으로 나누어떨어지지 않음)
+        if len(index) >= 2:
+            per_day = pd.Series(1, index=pd.DatetimeIndex(index).normalize()).groupby(level=0).size()
+            if len(per_day) >= 2:
+                return 252.0 * float(per_day.median())
         return 252.0 * STOCK_HOURS_PER_DAY * 3600 / step.total_seconds()
     return 365.0 * 86400 / step.total_seconds()
 
 
 @dataclass
 class BacktestConfig:
+    """백테스트 비용/제약 설정. ⚠️ 공개 API — 필드 변경 시 리뷰 필수."""
+
     fee_bps: float = 0.0            # 편도 수수료 (bps)
     slippage_bps: float = 0.0       # 편도 슬리피지 (bps)
     holding_cost_annual: float = 0.0  # 연율 보유비용 (예: 0.1 = 연 10%)
@@ -71,7 +90,7 @@ class BacktestConfig:
         """편도 거래비용 비율 (예: 4bps+1bps → 0.0005)."""
         return (self.fee_bps + self.slippage_bps) / 1e4
 
-    def scaled(self, mult: float) -> "BacktestConfig":
+    def scaled(self, mult: float) -> BacktestConfig:
         """수수료·슬리피지를 mult배 한 설정 (비용 민감도 분석용)."""
         return BacktestConfig(self.fee_bps * mult, self.slippage_bps * mult, self.holding_cost_annual,
                               self.holding_cost_side, self.max_leverage, self.periods_per_year, self.market)
@@ -79,6 +98,8 @@ class BacktestConfig:
 
 @dataclass
 class BacktestResult:
+    """백테스트 결과 컨테이너. 모든 시계열은 입력 가격과 같은 인덱스. ⚠️ 공개 API — 필드 변경 시 리뷰 필수."""
+
     returns: pd.Series          # 순수익률 (비용 차감 후)
     gross_returns: pd.Series    # 비용 차감 전
     trading_costs: pd.Series    # 바별 거래비용 (수익률 단위)
@@ -100,6 +121,10 @@ class BacktestResult:
         return self.positions.abs().sum(axis=1)
 
 
+def _is_ohlcv(x: object) -> bool:
+    return isinstance(x, pd.DataFrame) and {"open", "high", "low", "close"} <= set(x.columns)
+
+
 def _as_frame(x: pd.Series | pd.DataFrame, name: str = "asset") -> pd.DataFrame:
     if isinstance(x, pd.Series):
         return x.to_frame(name if x.name is None else str(x.name))
@@ -111,17 +136,24 @@ def run_backtest(
     target: pd.Series | pd.DataFrame,
     config: BacktestConfig | None = None,
 ) -> BacktestResult:
-    """목표 포지션 시계열로 백테스트를 실행한다.
+    """목표 포지션 시계열로 백테스트를 실행한다. ⚠️ 공개 API — 변경 시 리뷰 필수.
 
-    prices : 종가 Series(단일 종목) / DataFrame(다종목, 컬럼=종목) 또는 OHLCV DataFrame(close 사용)
-    target : 목표 포지션. 단일 종목은 -1..1 (레버리지 허용 시 초과 가능), 다종목은 종목별 비중.
+    prices : 종가 Series(단일 종목) / 종가 DataFrame(다종목, 컬럼=종목) / OHLCV DataFrame(close만 사용)
+    target : 목표 포지션 (shift 전, 바 t 종가 기준). 단일 종목은 Series, 다종목은 종목별 비중 DataFrame.
+             인덱스가 prices와 다르면 prices 인덱스로 맞추고 빈 곳은 0.
+    config : 비용/레버리지 설정. 연율화 계수는 config.periods_per_year → 없으면 인덱스로 추론.
+    반환   : BacktestResult (position = target.shift(1) 적용 후 결과)
     """
     cfg = config or BacktestConfig()
-    if isinstance(prices, pd.DataFrame) and "close" in prices.columns and isinstance(target, pd.Series):
-        market = prices.attrs.get("market", cfg.market)
+    market = getattr(prices, "attrs", {}).get("market", cfg.market)
+    if _is_ohlcv(prices):
+        # OHLCV 프레임은 target 형태와 무관하게 항상 close만 쓴다
+        # (이전 버전: DataFrame target이면 open/high/low/volume까지 '종목'으로 취급하던 버그)
         prices = prices["close"]
-    else:
-        market = getattr(prices, "attrs", {}).get("market", cfg.market)
+        if isinstance(target, pd.DataFrame):
+            if target.shape[1] != 1:
+                raise ValueError("OHLCV 단일 종목에는 Series 또는 1열 DataFrame target만 허용됩니다")
+            target = target.iloc[:, 0]
     close = _as_frame(prices, "asset").astype(float)
     tgt = _as_frame(target, close.columns[0]).reindex(close.index)
     if isinstance(target, pd.Series):
@@ -176,7 +208,7 @@ def run_backtest(
 
 def extract_trades(pos: pd.DataFrame, asset_ret: pd.DataFrame, cfg: BacktestConfig,
                    ppy: float) -> pd.DataFrame:
-    """보유 포지션에서 트레이드 목록을 추출한다.
+    """보유 포지션에서 트레이드 목록을 추출한다. ⚠️ 공개 API — 컬럼 변경 시 리뷰 필수.
 
     트레이드 = 같은 방향(부호)의 0이 아닌 포지션이 연속된 구간.
     - entry_time: 진입 체결 바 (첫 보유 바의 직전 바 종가)
@@ -229,12 +261,12 @@ def extract_trades(pos: pd.DataFrame, asset_ret: pd.DataFrame, cfg: BacktestConf
 
 
 def buy_and_hold(prices: pd.Series | pd.DataFrame, config: BacktestConfig | None = None) -> BacktestResult:
-    """비교 기준 Buy & Hold. 비용 없음, 첫 바 종가 진입.
+    """비교 기준 Buy & Hold. 비용 없음, 첫 바 종가 진입. ⚠️ 공개 API — 변경 시 리뷰 필수.
 
     단일 종목: 항상 100% 롱.  다종목: 가용 종목 동일비중(매 바 리밸런싱 가정).
     """
     cfg = config or BacktestConfig()
-    if isinstance(prices, pd.DataFrame) and "close" in prices.columns:
+    if _is_ohlcv(prices):
         close = prices[["close"]]
         market = prices.attrs.get("market", cfg.market)
     else:
