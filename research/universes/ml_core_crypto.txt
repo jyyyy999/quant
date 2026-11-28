@@ -1,0 +1,3 @@
+# ml_core (크립토): ml_lgbm 전용 소규모 유니버스. Binance USDT-M 선물 심볼
+BTCUSDT
+ETHUSDT

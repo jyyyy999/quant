@@ -1,0 +1,39 @@
+# us_largecap · 1d
+#   python run.py research --config research/configs/us_largecap_1d.yaml
+# 1배/2배 파일은 비용 블록(fee/slippage)만 다르다. 한쪽을 고치면 다른 쪽도 같이 고칠 것.
+# 판정 기준: research/criteria.yaml (비용 2배 기준은 *_2x 설정의 OOS Sharpe로 판정).
+# ⚠️ 생존편향 경고: us_largecap은 *현재(2026-11)* 대형주 30종 목록이다. 과거 시점 지수 구성종목이 아니므로
+#    그 시점에 없던 종목이 포함되고 사라진 종목은 빠진다 → 백테스트 성과가 위로 편향된다.
+#    이 설정의 결과는 생존편향 있음으로 표시하고 해석할 것.
+# 대상 전략: ml_lgbm 제외 단일종목 전략 전체. ml_lgbm은 계산비용 때문에 ml_core_*.yaml에서 일부 종목만.
+# dual_momentum/xsec_momentum은 다종목 전략이라 종목별 매트릭스가 지원하지 않아 제외.
+name: us_largecap_1d
+
+universe: research/universes/us_largecap.yaml
+
+data:
+  source: yfinance    # 배당·분할 수정 가격 (auto_adjust). 시작일은 종목별 상장/데이터 시작
+  end: "2026-11-27"   # 고정 (미포함). 1배/2배가 같은 데이터를 쓰도록
+
+intervals: [1d]
+
+walkforward:          # 1d: train 3년(365×3일) / test 6개월(365/2일). 파라미터는 학습 창 sharpe 최고값
+  train_days: 1095
+  test_days: 182.5
+
+costs:                # 편도 bps. 비용 1배
+  fee_bps: 1
+  slippage_bps: 3
+  holding_cost_annual: 0.01   # 공매도 대차비용 가정 (연율, 숏 포지션에만)
+  holding_cost_side: short
+
+strategies:           # param_grid/constraint 생략 → 각 전략 클래스 기본값
+  - name: adx_sma
+  - name: bollinger
+  - name: donchian
+  - name: keltner
+  - name: macd
+  - name: rsi_reversion
+  - name: sma_cross
+  - name: stochastic
+  - name: ts_momentum

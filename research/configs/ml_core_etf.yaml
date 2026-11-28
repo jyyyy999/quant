@@ -1,0 +1,28 @@
+# ml_core · ETF(SPY, QQQ) · 1d
+#   python run.py research --config research/configs/ml_core_etf.yaml
+# 1배/2배 파일은 비용 블록(fee/slippage)만 다르다. 한쪽을 고치면 다른 쪽도 같이 고칠 것.
+# 판정 기준: research/criteria.yaml (비용 2배 기준은 *_2x 설정의 OOS Sharpe로 판정).
+# ml_core: ml_lgbm 전용 (계산비용이 커서 BTC, ETH, SPY, QQQ만, 1d만).
+# 매트릭스 설정 하나는 데이터 소스·비용이 하나뿐이라 크립토(BTC, ETH)와 ETF(SPY, QQQ)를 나눈다.
+name: ml_core_etf
+
+universe: research/universes/ml_core_etf.txt
+
+data:
+  source: yfinance    # 배당·분할 수정 가격 (auto_adjust). 시작일은 종목별 상장/데이터 시작
+  end: "2026-11-27"   # 고정 (미포함). 1배/2배가 같은 데이터를 쓰도록
+
+intervals: [1d]
+
+walkforward:          # 1d: train 3년(365×3일) / test 6개월(365/2일). 파라미터는 학습 창 sharpe 최고값
+  train_days: 1095
+  test_days: 182.5
+
+costs:                # 편도 bps. 비용 1배
+  fee_bps: 1
+  slippage_bps: 2
+  holding_cost_annual: 0.01   # 공매도 대차비용 가정 (연율, 숏 포지션에만)
+  holding_cost_side: short
+
+strategies:           # param_grid/constraint 생략 → 각 전략 클래스 기본값
+  - name: ml_lgbm
