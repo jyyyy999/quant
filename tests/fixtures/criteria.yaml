@@ -1,0 +1,43 @@
+# 테스트용 선정 기준 예시 (research/criteria.yaml이 main에 없을 때 사용)
+#
+# 형식은 사전 등록 기준 초안(research/criteria.yaml, backtest-criteria 브랜치)과 같다.
+# 각 항목: op(>, >=, <, <=) + value. 모든 항목을 만족해야 통과.
+# 지표 이름 → quant.research.report.CRITERION_METRICS 참고.
+version: 1
+fixed_at: "2026-11-28"
+
+criteria:
+  dsr:
+    description: Deflated Sharpe Ratio (n_trials = run에서 시도한 전체 조합 수)
+    op: ">"
+    value: 0.95
+
+  pbo:
+    description: 전략별 PBO (CSCV)
+    scope: per_strategy
+    op: "<"
+    value: 0.3
+
+  oos_sharpe_cost_2x:
+    description: 비용 2배 run의 OOS Sharpe
+    cost_multiplier: 2.0
+    op: ">"
+    value: 0.5
+
+  oos_trades:
+    description: OOS 거래 수
+    op: ">="
+    value: 30
+
+  universe_breadth:
+    description: 같은 전략에서 OOS Sharpe > 0 인 종목 비율
+    metric: oos_sharpe
+    metric_op: ">"
+    metric_value: 0.0
+    op: ">="
+    value: 0.30
+
+  oos_mdd:
+    description: OOS 최대낙폭 (절댓값, 0.40 = 40%)
+    op: "<"
+    value: 0.40
