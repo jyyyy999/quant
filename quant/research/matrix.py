@@ -21,6 +21,13 @@ matrix.parquet 컬럼:
 
 각 성공 조합은 results.db에도 command="walkforward" 행으로 기록된다 (params.matrix_run_id로 묶임).
 실패한 조합은 건너뛰고 errors.json에 남긴다. 파라미터 선택 기준은 sharpe 고정.
+
+펀딩비 (`funding: auto`, 기본 off): Binance 선물(data.source=binance, market=futures) 전용.
+종목별 실제 펀딩비(`data.load_binance_funding`)를 메인 프로세스에서 한 번 로드해 엔진의 `funding` 인자로
+워크포워드(학습 구간 그리드 서치 + OOS)에 넘긴다. 롱은 양의 펀딩비를 지불, 숏은 수취.
+고정 연율 보유비용(costs.holding_cost_annual)은 별도로 함께 부과되므로, 이중 계상을 피하려면 0으로 둔다.
+펀딩비 로드 실패 또는 데이터 구간에 펀딩비가 없으면 해당 (종목, 간격)의 모든 조합이 data 단계 실패로 기록된다.
+results.db의 source에는 '+funding'이 붙는다 (예: binance-futures+funding).
 """
 
 from __future__ import annotations
@@ -59,6 +66,7 @@ MATRIX_COLUMNS = ("run_id", "strategy", "symbol", "interval", "n_windows", "oos_
 DEFAULT_RESULTS_DIR = ROOT_DIR / "research" / "results"
 DATA_SOURCES = ("synthetic", "binance", "yfinance")
 HOLDING_SIDES = ("both", "long", "short")
+FUNDING_MODES = ("off", "auto")
 SELECTION_METRIC = "sharpe"
 
 
@@ -85,6 +93,7 @@ class MatrixConfig:
     slippage_bps: float
     holding_cost_annual: float
     holding_cost_side: str = "both"
+    funding: str = "off"              # off | auto (auto: Binance 선물 실제 펀딩비 반영)
     source: str = "synthetic"
     market: str = "crypto"            # synthetic: crypto|stock / binance: futures|spot / yfinance: stock
     bars: int = 2000                  # synthetic 전용
@@ -111,7 +120,8 @@ class MatrixConfig:
 
     @property
     def source_label(self) -> str:
-        return f"binance-{self.market}" if self.source == "binance" else self.source
+        base = f"binance-{self.market}" if self.source == "binance" else self.source
+        return base + ("+funding" if self.funding == "auto" else "")
 
 
 def _resolve(path: str | Path) -> Path:
@@ -234,6 +244,15 @@ def load_config(path: str | Path) -> MatrixConfig:
         raise ValueError("fee_bps+slippage_bps가 0입니다. 비용 없는 결과는 보고 금지 — "
                          "엔진 검증용이면 costs.allow_zero_cost: true를 명시하세요")
 
+    funding = raw.get("funding", "off")
+    if funding is False or funding is None:  # YAML의 off/no가 False로 읽히는 경우
+        funding = "off"
+    if funding not in FUNDING_MODES:
+        raise ValueError(f"funding은 {FUNDING_MODES} 중 하나여야 합니다: {funding!r}")
+    if funding == "auto" and (source != "binance" or market != "futures"):
+        raise ValueError("funding: auto는 Binance 선물(data.source: binance, data.market: futures)에서만 "
+                         f"지원합니다 (현재: {source}/{market})")
+
     workers = raw.get("workers")
     return MatrixConfig(
         name=str(raw.get("name") or p.stem),
@@ -246,6 +265,7 @@ def load_config(path: str | Path) -> MatrixConfig:
         slippage_bps=slip,
         holding_cost_annual=hold,
         holding_cost_side=side,
+        funding=funding,
         source=source,
         market=market,
         bars=int(data.get("bars", 2000)),
@@ -281,6 +301,21 @@ def load_series(cfg: MatrixConfig, symbol: str, interval: str) -> pd.DataFrame:
     return df
 
 
+def load_funding(cfg: MatrixConfig, symbol: str, df: pd.DataFrame, interval: str) -> pd.Series | None:
+    """funding: auto면 df 구간의 실제 펀딩비(정산 시각 인덱스, 값=funding_rate)를 반환, off면 None.
+
+    구간은 [첫 바 시작, 마지막 바 종가] (마지막 바 종가 시각의 정산 포함). 펀딩비는 신호에 쓰이지 않고
+    엔진이 바 t 보유 포지션 × 바 t 구간 정산분으로만 부과하므로 룩어헤드가 없다.
+    """
+    if cfg.funding != "auto":
+        return None
+    end = df.index[-1] + qd.interval_to_timedelta(interval) + pd.Timedelta(milliseconds=1)  # end 미포함
+    f = qd.load_binance_funding(symbol, df.index[0], end)
+    if f.empty:
+        raise ValueError(f"{symbol}: 데이터 구간에 해당하는 펀딩비가 없습니다")
+    return f["funding_rate"]
+
+
 def to_daily_returns(returns: pd.Series, interval: str) -> pd.Series:
     """일봉 미만 간격이면 UTC 날짜별로 복리 합산, 아니면 그대로. 바가 없는 날은 만들지 않는다."""
     r = returns.astype(float)
@@ -307,7 +342,7 @@ def _run_combo(task: dict[str, Any]) -> dict[str, Any]:
         cfg = BacktestConfig(**task["costs"], max_leverage=task["max_leverage"], market=task["market"],
                              periods_per_year=task["periods_per_year"])
         wf = walk_forward(df, spec.name, grid, cfg, task["train_days"], task["test_days"], constraint,
-                          spec.params, metric=SELECTION_METRIC)
+                          spec.params, metric=SELECTION_METRIC, funding=task.get("funding"))
         m = result_metrics(wf.oos)
         out_path = Path(task["oos_abs"])
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -387,8 +422,9 @@ def run_matrix(cfg: MatrixConfig, workers: int | None = None, db_path: str | Pat
             try:
                 df = load_series(cfg, symbol, interval)
                 ppy = infer_periods_per_year(df.index, cfg.asset_market, interval)
+                funding = load_funding(cfg, symbol, df, interval)
             except Exception as e:  # noqa: BLE001
-                df = None
+                df = funding = None
                 load_err = {"stage": "data", "error": f"{type(e).__name__}: {e}",
                             "traceback": traceback.format_exc()}
             for spec in cfg.strategies:
@@ -398,7 +434,7 @@ def run_matrix(cfg: MatrixConfig, workers: int | None = None, db_path: str | Pat
                     errors.append({**key, **load_err})
                     continue
                 rel = f"oos_returns/{idx:04d}_{_safe(spec.name)}_{_safe(symbol)}_{_safe(interval)}.parquet"
-                tasks.append({**key, "spec": spec, "data": df, "market": cfg.asset_market,
+                tasks.append({**key, "spec": spec, "data": df, "funding": funding, "market": cfg.asset_market,
                               "periods_per_year": ppy, "costs": costs, "max_leverage": cfg.max_leverage,
                               "train_days": cfg.train_days, "test_days": cfg.test_days,
                               "oos_rel": rel, "oos_abs": str(run_dir / rel)})
@@ -462,5 +498,5 @@ def run_matrix(cfg: MatrixConfig, workers: int | None = None, db_path: str | Pat
     (run_dir / "errors.json").write_text(json.dumps(errors, ensure_ascii=False, indent=2), encoding="utf-8")
     log(f"[research] 완료: 성공 {len(rows)} / 실패 {len(errors)} · 비용 편도 {cfg.cost_bps:g}bps "
         f"(fee {cfg.fee_bps:g} + slip {cfg.slippage_bps:g}), 보유비용 연 {cfg.holding_cost_annual * 100:g}% "
-        f"({cfg.holding_cost_side}) · 결과: {run_dir}")
+        f"({cfg.holding_cost_side}) · 펀딩비 {'실데이터' if cfg.funding == 'auto' else '없음'} · 결과: {run_dir}")
     return MatrixRun(run_id, run_dir, matrix, errors)
