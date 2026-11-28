@@ -19,7 +19,9 @@
     --jobs N         병렬 프로세스 수. 기본은 설정의 workers → CPU 코어 수 - 2 (`default_jobs()`)
     이어하기(기본)    같은 이름·같은 설정(config.yaml 비교)의 미완료 run이 있으면 완료 조합을 건너뛰고 이어서 실행한다.
                      중간에 꺼져도 같은 명령을 다시 실행하면 된다. --resume RUN_ID로 지정, --fresh로 새 run 강제.
-                     walkforward 단계 실패는 완료로 기록(재실행해도 같음), data/worker 실패는 다시 시도한다.
+                     walkforward 단계 실패는 완료로 기록(재실행해도 같음). data/worker 실패와
+                     resource 실패(조합 실행 중 MemoryError·OSError: 메모리 부족, 디스크 부족, 파일 잠금 등)는
+                     완료로 기록하지 않고 다시 시도한다 (남아 있으면 status=incomplete).
     데이터            메인 프로세스가 (종목, 간격)마다 한 번만 로드하고 워커에는 풀 initializer로 한 번만 넘긴다.
 
 matrix.parquet 컬럼:
@@ -347,6 +349,9 @@ def to_daily_returns(returns: pd.Series, interval: str) -> pd.Series:
 # 메인 프로세스가 (종목, 간격)마다 한 번만 로드하고, 프로세스 풀 initializer로 워커마다 *한 번만* 넘긴다.
 # 작업(task)에는 키만 들어가므로 조합마다 데이터를 다시 읽거나 다시 직렬화하지 않는다.
 _DATASETS: dict[tuple[str, str], tuple[pd.DataFrame, pd.Series | None, float]] = {}
+# 조합 실행 중 이 예외는 전략/데이터 탓이 아닌 일시적 환경 실패로 보고 stage="resource"(재시도 대상)로 돌려준다.
+# MemoryError: 병렬 부하 중 메모리 부족 / OSError: 디스크 부족, 백신·인덱서의 파일 잠금 등 (oos_returns 쓰기 포함)
+RESOURCE_ERRORS: tuple[type[BaseException], ...] = (MemoryError, OSError)
 
 
 def _init_worker(datasets: dict[tuple[str, str], tuple[pd.DataFrame, pd.Series | None, float]]) -> None:
@@ -379,6 +384,10 @@ def _run_combo(task: dict[str, Any]) -> dict[str, Any]:
                 "is_sharpe": float(is_col.mean()) if is_col.notna().any() else math.nan,
                 "oos_start": pd.Timestamp(wf.oos.returns.index[0]).isoformat(),
                 "oos_end": pd.Timestamp(wf.oos.returns.index[-1]).isoformat()}
+    except RESOURCE_ERRORS as e:
+        # 메모리 부족·디스크/파일 잠금 등 환경 탓의 일시적 실패 → 완료로 기록하지 않고 이어하기 때 재시도
+        return {**key, "ok": False, "stage": "resource", "error": f"{type(e).__name__}: {e}",
+                "traceback": traceback.format_exc()}
     except Exception as e:  # noqa: BLE001 - 조합 단위 실패는 기록 후 건너뛴다
         return {**key, "ok": False, "stage": "walkforward", "error": f"{type(e).__name__}: {e}",
                 "traceback": traceback.format_exc()}
@@ -390,7 +399,8 @@ def _run_combo(task: dict[str, Any]) -> dict[str, Any]:
 COMBO_DIR = "combos"          # 완료 조합 기록 (조합당 JSON 하나, 원자적 쓰기)
 STATUS_FILE = "status.json"   # {"state": "running" | "complete", "done", "total", ...}
 RUN_LOG = "run.log"           # 진행 로그 (이어하기 시 덧붙임)
-# 다시 돌려도 같은 결과가 나오는 실패만 완료로 기록한다. data/worker 단계 실패는 이어하기 때 다시 시도한다.
+# 다시 돌려도 같은 결과가 나오는 실패만 완료로 기록한다.
+# data/worker/resource 단계 실패는 일시적일 수 있으므로 이어하기 때 다시 시도한다.
 PERSISTED_ERROR_STAGES = ("walkforward",)
 ERROR_KEYS = ("idx", "strategy", "symbol", "interval", "stage", "error", "traceback")
 
@@ -733,7 +743,7 @@ def run_matrix(cfg: MatrixConfig, workers: int | None = None, db_path: str | Pat
         f"(fee {cfg.fee_bps:g} + slip {cfg.slippage_bps:g}), 보유비용 연 {cfg.holding_cost_annual * 100:g}% "
         f"({cfg.holding_cost_side}) · 펀딩비 {'실데이터' if cfg.funding == 'auto' else '없음'} · 결과: {run_dir}")
     if retryable:
-        log(f"[research] 재시도 가능한 실패 {len(retryable)}개 (data/worker) — "
+        log(f"[research] 재시도 가능한 실패 {len(retryable)}개 (data/worker/resource) — "
             "같은 명령으로 다시 실행하면 이어서 재시도")
     return MatrixRun(run_id, run_dir, matrix, errors, jobs=n_jobs, resumed=resumed, skipped=skipped)
 

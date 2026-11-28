@@ -219,6 +219,70 @@ def test_data_failure_is_retried_on_resume(tmp_path, monkeypatch):
     assert read_status(second.run_dir)["state"] == "complete"
 
 
+@pytest.mark.parametrize("where, exc", [
+    ("walk_forward", MemoryError("unable to allocate")),          # 병렬 부하 중 메모리 부족
+    ("to_parquet", PermissionError(13, "file locked by scanner")),  # OSError: 백신/인덱서 파일 잠금
+    ("to_parquet", OSError(28, "No space left on device")),       # OSError: 디스크 부족
+])
+def test_resource_failure_is_retried_on_resume(tmp_path, monkeypatch, where, exc):
+    """MemoryError/OSError는 일시적 실패(stage=resource) → 완료로 기록하지 않고 다음 실행에서 재시도한다."""
+    cfg = load_config(write_config(tmp_path, base_config(tmp_path)))
+    target = ("sma_cross", "BBB")
+
+    if where == "walk_forward":
+        real = mx.walk_forward
+
+        def flaky(df, strategy_name, *args, **kwargs):
+            if strategy_name == target[0] and df is mx._DATASETS[(target[1], "1d")][0]:
+                raise exc
+            return real(df, strategy_name, *args, **kwargs)
+
+        monkeypatch.setattr(mx, "walk_forward", flaky)
+        restore = (mx, "walk_forward", real)
+    else:
+        real = pd.DataFrame.to_parquet
+
+        def flaky(self, path, *args, **kwargs):
+            if f"_{target[0]}_{target[1]}_" in Path(path).name:
+                raise exc
+            return real(self, path, *args, **kwargs)
+
+        monkeypatch.setattr(pd.DataFrame, "to_parquet", flaky)
+        restore = (pd.DataFrame, "to_parquet", real)
+
+    first = run_matrix(cfg, verbose=False, resume="auto")
+    assert [(e["strategy"], e["symbol"], e["stage"]) for e in first.errors] == [(*target, "resource")]
+    assert type(exc).__name__ in first.errors[0]["error"]
+    assert len(first.matrix) == 3
+    assert read_status(first.run_dir)["state"] == "incomplete"  # 같은 명령을 다시 돌리면 이어하기 대상
+    assert not any(f"_{target[0]}_{target[1]}_" in p.name for p in (first.run_dir / mx.COMBO_DIR).glob("*.json"))
+    assert "재시도 가능한 실패 1개" in (first.run_dir / mx.RUN_LOG).read_text(encoding="utf-8")
+
+    monkeypatch.setattr(*restore)  # 일시적 원인 해소 (undo()는 results.db 격리까지 되돌리므로 쓰지 않는다)
+    calls = count_calls(monkeypatch, "_run_combo")
+    second = run_matrix(cfg, verbose=False, resume="auto")
+    assert second.run_id == first.run_id and second.resumed
+    assert [(t[0]["strategy"], t[0]["symbol"]) for t in calls] == [target]  # 실패한 조합만 재실행
+    assert len(second.matrix) == 4 and not second.errors
+    assert read_status(second.run_dir)["state"] == "complete"
+
+
+def test_non_resource_exception_stays_final(tmp_path, monkeypatch):
+    """일반 예외(전략/데이터 로직 실패)는 기존대로 walkforward 단계 실패로 완료 기록된다."""
+    real = mx.walk_forward
+
+    def broken(df, strategy_name, *args, **kwargs):
+        if strategy_name == "rsi_reversion":
+            raise ValueError("deterministic bug")
+        return real(df, strategy_name, *args, **kwargs)
+
+    monkeypatch.setattr(mx, "walk_forward", broken)
+    cfg = load_config(write_config(tmp_path, base_config(tmp_path)))
+    run = run_matrix(cfg, verbose=False, resume="auto")
+    assert {e["stage"] for e in run.errors} == {"walkforward"} and len(run.errors) == 2
+    assert read_status(run.run_dir)["state"] == "complete"
+
+
 def test_walkforward_failure_is_final_and_not_retried(tmp_path, monkeypatch):
     raw = base_config(tmp_path, intervals=["1d", "1h"])  # 1h × 500바: 학습 창 부족 → walkforward 실패
     cfg = load_config(write_config(tmp_path, raw))

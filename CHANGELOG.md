@@ -44,6 +44,7 @@
   같은 이름·같은 `config.yaml`(workers 제외)의 미완료 run을 찾아 완료 조합은 건너뛰고 나머지만 실행한 뒤 `matrix.parquet`/`errors.json`을 다시 만든다.
   `--resume RUN_ID`로 지정, `--fresh`로 새 run 강제. 설정이 다른 run은 이어하지 않는다 (지정 시 설정 오류).
   walkforward 단계 실패는 완료로 기록(재실행해도 같음), data/worker 단계 실패는 남아 있으면 `status=incomplete`로 두고 다음 실행 때 재시도.
+  조합 실행 중 `MemoryError`·`OSError`(메모리/디스크 부족, 파일 잠금 등)는 `stage=resource`로 기록해 walkforward 실패로 영구 기록하지 않고 같은 방식으로 재시도한다.
   `run_matrix()`의 기본값은 `resume=None`(항상 새 run)으로 기존 API 동작 유지.
   - `results.db` 기록이 실행 끝 일괄 → **조합 완료 시점**으로 바뀌었다 (이어하기 때 중복 기록 없음).
 - **데이터 1회 로드**: (종목, 간격) 데이터와 펀딩비를 메인 프로세스에서 한 번만 로드하고(이어하기 땐 남은 조합의 것만),
