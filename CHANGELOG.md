@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## Unreleased
+
+- `quant.research.robustness`에 DSR, CSCV 기반 PBO, Sharpe 신뢰구간, 거래 순서 셔플, 국면별 성과 지표를 추가했다.
+  `quant.research`를 패키지로 전환했으며 기존 리서치 함수는 같은 경로에서 import할 수 있다.
+
 ## 0.4.0 — 1단계: 전략·데이터·포트폴리오·ML 확장 (2026-11-28)
 
 (버전 0.3.0은 별도로 배포하지 않았고, 0.2.0 이후의 1단계 작업 전체가 0.4.0에 포함된다.)
