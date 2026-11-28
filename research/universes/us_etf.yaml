@@ -1,0 +1,31 @@
+# us_etf — 미국 광범위·자산군 ETF 10종 + GICS 섹터 ETF 11종
+# yfinance 심볼 기준이며, 로더는 배당·분할 수정 가격(auto_adjust)을 사용한다.
+name: us_etf
+description: 미국 ETF 10종 + GICS 섹터 ETF 11종
+market: stock
+intervals: [1d]
+funding: false
+symbols:
+  # 광범위·자산군
+  - SPY
+  - QQQ
+  - IWM
+  - EFA
+  - EEM
+  - TLT
+  - IEF
+  - GLD
+  - DBC
+  - VNQ
+  # GICS 섹터 11종
+  - XLK
+  - XLF
+  - XLE
+  - XLV
+  - XLI
+  - XLY
+  - XLP
+  - XLU
+  - XLB
+  - XLRE
+  - XLC

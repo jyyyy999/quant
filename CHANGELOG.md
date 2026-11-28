@@ -34,6 +34,24 @@
 - `tests/test_engine_funding.py` 추가 (손계산 합계, 롱/숏 부호, 정산 시각 경계, 봉 간격 무관성, 룩어헤드, `funding=None` 동일성, CLI).
   `tests/test_public_api.py`는 `run_backtest` / `extract_trades` 새 인자를 반영해 갱신.
 
+### 유니버스 정의와 캐시 수집 도구
+
+- **유니버스 YAML** (`research/universes/`): `crypto_major`(Binance USDT-M 선물 메이저 10종, 1d·4h+펀딩비),
+  `us_etf`(미국 광범위·자산군 ETF 10종 + GICS 섹터 ETF 11종), `us_largecap`(현재 대형주 30종).
+  `us_largecap`은 현재 구성종목 기준이라 생존편향이 있음을 파일 상단 주석과 `survivorship_bias: true`로 명시했다.
+  `scripts/universes.py`가 YAML 스키마를 검증하고 수집 작업(job)을 만든다 (네트워크 없음).
+- **`scripts/fetch_universe.py`**: 유니버스 YAML을 받아 기존 로더(`quant.data`)로 1d, 크립토 4h OHLCV와
+  크립토 USDT-M 펀딩비를 `data/*.parquet` 캐시에 채운다. 작업별 진행률을 표시하고, 실패는 모아서 마지막에
+  `심볼 간격: 오류` 목록으로 출력한다(실패해도 나머지는 계속). `--refresh`, `--data-dir`, `--no-progress` 지원.
+  - 로더가 네트워크 실패 후 오래된 캐시를 반환하며 `[data] ... 캐시 사용` 경고를 출력하는 경우를
+    **실패**로 처리한다(exit code 1, 실패 목록 포함). `quant/data.py`의 폴백 동작은 그대로 둔다.
+- **`scripts/data_report.py`**: `data/*.parquet`를 스캔해 종목·데이터셋별 기간, NaN, 크립토 고정 간격 대비
+  빠진 봉 수, 일간 종가 수익률 ±50% 초과 이상치(4h는 일별 마지막 종가로 리샘플)를 표로 출력한다.
+  읽기 실패 파일은 별도로 모아 보고한다.
+- `quant/` 코드는 수정하지 않았다.
+- 테스트: 유니버스 스키마/내용, 작업 생성/중복 제거, 수집 성공·부분 실패·CLI, 리포트 통계·표·실패 처리.
+  실제 네트워크 경로는 `tests/test_universe_fetch_network.py` (`@pytest.mark.network`, CI 제외).
+
 ## 0.4.0 — 1단계: 전략·데이터·포트폴리오·ML 확장 (2026-11-28)
 
 (버전 0.3.0은 별도로 배포하지 않았고, 0.2.0 이후의 1단계 작업 전체가 0.4.0에 포함된다.)

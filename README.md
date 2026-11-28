@@ -30,6 +30,10 @@ quant/
     sma_cross.py, donchian.py, rsi_reversion.py, bollinger.py, ts_momentum.py, xsec_momentum.py
   research.py      그리드 서치, 워크포워드, 비용 민감도
   report.py        단일 HTML 리포트 (이미지 base64 내장)
+research/universes/ 유니버스 YAML (crypto_major, us_etf, us_largecap)
+scripts/
+  fetch_universe.py  유니버스 YAML → parquet 캐시 수집 (OHLCV 1d/4h, 크립토 펀딩비)
+  data_report.py     캐시 품질 요약 (기간·결측·이상치)
 run.py             CLI (backtest / optimize / walkforward)
 tests/             pytest (계약, 룩어헤드, 비용, 연율화, 공개 API, 실제 데이터[network])
 data/              다운로드 캐시 (git 제외)
@@ -77,6 +81,31 @@ res = run_backtest(prices, target, cfg, funding=funding["funding_rate"])
 ```
 
 OHLCV 캐시는 `data/*.parquet`에 저장되며, 마지막 봉 이후분만 증분 갱신합니다.
+
+### 유니버스 데이터 수집 (`research/universes/`)
+
+`research/universes/*.yaml`에 종목 목록과 수집할 간격을 정의합니다.
+`crypto_major`(Binance USDT-M 선물 10종, 1d·4h+펀딩비), `us_etf`(미국 ETF 10종+섹터 ETF 11종),
+`us_largecap`(현재 대형주 30종)이 들어 있습니다. `us_largecap`은 **현재 구성종목 기준이라 생존편향이 있습니다**
+(파일 상단 주석 참고).
+
+```bash
+# 전체 유니버스 수집 (기존 캐시는 증분 갱신)
+python scripts/fetch_universe.py
+
+# 특정 유니버스만, 캐시를 무시하고 전체 이력 다시 받기
+python scripts/fetch_universe.py research/universes/crypto_major.yaml --refresh
+
+# 다른 캐시 디렉터리에 받기
+python scripts/fetch_universe.py --data-dir /tmp/quant-cache
+
+# 수집한 캐시 품질 요약: 기간·결측·일간 ±50% 초과 이상치
+python scripts/data_report.py
+python scripts/data_report.py --threshold 0.3 --max-details 10
+```
+
+수집 결과는 기존 로더와 같은 `data/*.parquet` 캐시에 저장됩니다(심볼·데이터셋별 1파일).
+네트워크가 필요한 테스트는 `tests/test_universe_fetch_network.py`에 `@pytest.mark.network`로 분리되어 있습니다.
 
 ### 주요 옵션
 
