@@ -211,3 +211,56 @@ def test_cli_research_report(results: Path, tmp_path: Path):
     assert path == out and out.exists()
     with pytest.raises(SystemExit, match="matrix.parquet"):
         cli.main(["research-report", "--run-id", "missing", "--results-dir", str(results), "--out", str(out)])
+
+
+def _drop_rows(root: Path, run_id: str, keys: list[tuple[str, str]]) -> None:
+    path = root / run_id / "matrix.parquet"
+    m = pd.read_parquet(path)
+    m = m[~m.set_index(["strategy", "symbol"]).index.isin(keys)]
+    m.to_parquet(path, index=False)
+
+
+def _cells(doc: str) -> list[str]:
+    import re
+    return re.findall(r"<td>(.*?)</td>", doc)
+
+
+def test_nan_rendered_as_na_with_reason(tmp_path: Path):
+    root = tmp_path / "results"
+    make_run(root, "run1x")
+    make_run(root, "run2x", cost_mult=2.0)
+    _drop_rows(root, "run1x", [("bad", "BBB"), ("bad", "CCC")])  # bad 전략은 조합 1개 → PBO 계산 불가
+    _drop_rows(root, "run2x", [("good", "CCC")])                 # 비용 2배 run에 조합 하나 없음
+    doc = build_research_report("run1x", "run2x", CRITERIA, results_dir=root, out_path=tmp_path / "a.html",
+                                n_bootstrap=50).read_text(encoding="utf-8")
+    cells = _cells(doc)
+    assert not [c for c in cells if c.strip().lower() in ("nan", "-nan", "inf", "none", "nan%")]
+    assert not [c for c in cells if "nan" in c.lower().split()]
+    assert "N/A (조합 2개 미만)" in cells                     # PBO 값
+    assert "N/A (PBO 미계산)" in cells                         # 블록 수가 0으로 보이지 않음
+    assert "N/A (PBO 계산 불가: 조합 2개 미만)" in cells        # 기준 판정 표의 pbo 값
+    assert "N/A (2x run에 조합 없음)" in cells                 # 비용 비교 표
+    assert "N/A (한쪽 run에 조합 없음)" in cells
+    assert "N/A (비용 2배 run에 해당 조합 없음)" in cells       # 기준 판정 표의 oos_sharpe_cost_2x 값
+
+    doc = build_research_report("run1x", None, CRITERIA, results_dir=root, out_path=tmp_path / "b.html",
+                                n_bootstrap=50).read_text(encoding="utf-8")
+    cells = _cells(doc)
+    assert cells.count("N/A (비용 2배 run 없음)") == 4         # 남은 조합 4개 모두
+    assert not [c for c in cells if c.strip().lower() == "nan"]
+
+
+# 판정에 쓰는 필드 — 설명(description) 문구는 달라도 되지만 이 값들은 사전 등록 기준과 같아야 한다.
+CRITERIA_FIELDS = ("op", "value", "metric", "metric_op", "metric_value", "cost_multiplier", "scope")
+PREREGISTERED = Path(__file__).resolve().parent.parent / "research" / "criteria.yaml"
+
+
+def criteria_spec(path: Path) -> dict[str, dict[str, object]]:
+    items = yaml.safe_load(path.read_text(encoding="utf-8"))["criteria"]
+    return {name: {f: c.get(f) for f in CRITERIA_FIELDS} for name, c in items.items()}
+
+
+@pytest.mark.skipif(not PREREGISTERED.exists(), reason="research/criteria.yaml이 아직 없음")
+def test_fixture_criteria_match_preregistered():
+    """tests/fixtures/criteria.yaml이 사전 등록 기준(research/criteria.yaml)과 조용히 어긋나지 않게 한다."""
+    assert criteria_spec(CRITERIA) == criteria_spec(PREREGISTERED)

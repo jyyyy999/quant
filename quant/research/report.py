@@ -124,24 +124,27 @@ def leaderboard(run: RunData, *, n_bootstrap: int = 2000, seed: int = 0) -> pd.D
     for i, row in run.matrix.iterrows():
         r = run.returns[i]
         lo = hi = dsr = math.nan
-        if len(r) > 2 and np.ptp(r.to_numpy()) > 0:
+        ci_note = dsr_note = ""
+        if len(r) <= 2 or np.ptp(r.to_numpy()) == 0:
+            ci_note = dsr_note = f"OOS 수익률 {len(r)}개 또는 변동 없음"
+        else:
             ann = math.sqrt(infer_periods_per_year(pd.DatetimeIndex(r.index), run.market, "1d"))
             try:
                 lo, hi = (v * ann for v in sharpe_confidence_interval(r.to_numpy(), 0.05, "bootstrap",
                                                                      n_bootstrap=n_bootstrap, seed=seed))
-            except ValueError:
-                pass
+            except ValueError as e:
+                ci_note = str(e)
             try:
                 dsr = deflated_sharpe_ratio(sr[i], trials, len(r), float(skew(r)),
                                             float(kurtosis(r, fisher=False)), sr_var)
-            except ValueError:
-                pass
+            except ValueError as e:
+                dsr_note = str(e)
         rows.append({**{k: row[k] for k in KEY}, "oos_sharpe": row["oos_sharpe"], "sharpe_ci_low": lo,
                      "sharpe_ci_high": hi, "dsr": dsr, "oos_cagr": row["oos_cagr"], "oos_mdd": row["oos_mdd"],
                      "oos_trades": row["oos_trades"], "is_sharpe": row["is_sharpe"], "cost_bps": row["cost_bps"],
-                     "n_obs": len(r), "n_trials": trials})
+                     "n_obs": len(r), "n_trials": trials, "ci_note": ci_note, "dsr_note": dsr_note})
     cols = [*KEY, "oos_sharpe", "sharpe_ci_low", "sharpe_ci_high", "dsr", "oos_cagr", "oos_mdd", "oos_trades",
-            "is_sharpe", "cost_bps", "n_obs", "n_trials"]
+            "is_sharpe", "cost_bps", "n_obs", "n_trials", "ci_note", "dsr_note"]
     board = pd.DataFrame(rows, columns=cols)
     return board.sort_values("oos_sharpe", ascending=False, na_position="last", kind="stable").reset_index(drop=True)
 
@@ -165,7 +168,7 @@ def strategy_pbo(run: RunData, max_splits: int = 16) -> pd.DataFrame:
             except ValueError as e:
                 note = str(e)
         rows.append({"strategy": strategy, "pbo": pbo, "n_combos": len(cols), "n_obs": n_obs,
-                     "n_splits": n_splits if np.isfinite(pbo) else 0, "note": note})
+                     "n_splits": n_splits if np.isfinite(pbo) else math.nan, "note": note})
     return pd.DataFrame(rows, columns=["strategy", "pbo", "n_combos", "n_obs", "n_splits", "note"])
 
 
@@ -201,12 +204,15 @@ def load_criteria(path: str | Path) -> dict[str, dict[str, Any]]:
 
 
 def _criterion_values(name: str, c: dict[str, Any], board: pd.DataFrame, pbo: pd.DataFrame,
-                      cost: pd.DataFrame | None) -> tuple[pd.Series, str]:
-    """기준 하나의 조합별 판정 값과 (값이 없을 때의) 사유."""
+                      cost: pd.DataFrame | None) -> tuple[pd.Series, str | pd.Series]:
+    """기준 하나의 조합별 판정 값과 (값이 없을 때의) 사유 — 사유는 공통 문자열 또는 조합별 Series."""
     if name == "dsr":
-        return board["dsr"], "DSR 계산 불가"
+        note = board["dsr_note"] if "dsr_note" in board else pd.Series("", index=board.index)
+        return board["dsr"], "DSR 계산 불가" + note.map(lambda n: f": {n}" if n else "")
     if name == "pbo":
-        return board["strategy"].map(pbo.set_index("strategy")["pbo"]), "PBO 계산 불가"
+        p = pbo.set_index("strategy")
+        note = board["strategy"].map(p["note"]).fillna("해당 전략 PBO 없음")
+        return board["strategy"].map(p["pbo"]), "PBO 계산 불가" + note.map(lambda n: f": {n}" if n else "")
     if name == "oos_sharpe_cost_2x":
         if cost is None:
             return pd.Series(np.nan, index=board.index), "비용 2배 run 없음"
@@ -227,24 +233,32 @@ def _criterion_values(name: str, c: dict[str, Any], board: pd.DataFrame, pbo: pd
 
 def evaluate_criteria(board: pd.DataFrame, pbo: pd.DataFrame, criteria: dict[str, dict[str, Any]],
                       cost: pd.DataFrame | None = None) -> pd.DataFrame:
-    """조합별 통과/탈락. 반환: KEY + 기준별 값 + passed(bool) + failed(탈락 기준 이름 리스트) + reasons(문자열)."""
+    """조합별 통과/탈락.
+
+    반환: KEY + 기준별 값 + passed(bool) + failed(탈락 기준 이름 리스트) + reasons(문자열)
+    + na_reasons(조합별 dict: 기준 이름 → 값을 계산할 수 없었던 사유).
+    """
     out = board[KEY].copy()
     failed: list[list[str]] = [[] for _ in range(len(board))]
     reasons: list[list[str]] = [[] for _ in range(len(board))]
+    na_reasons: list[dict[str, str]] = [{} for _ in range(len(board))]
     for name, c in criteria.items():
-        values, missing_reason = _criterion_values(name, c, board, pbo, cost)
+        values, missing = _criterion_values(name, c, board, pbo, cost)
+        missing_list = list(missing) if isinstance(missing, pd.Series) else [missing] * len(board)
         out[name] = values.to_numpy()
         op, threshold = c["op"], float(c["value"])
         for pos, v in enumerate(values.to_numpy(dtype=float)):
             if not np.isfinite(v):
                 failed[pos].append(name)
-                reasons[pos].append(f"{name}: {missing_reason}")
+                reasons[pos].append(f"{name}: {missing_list[pos]}")
+                na_reasons[pos][name] = missing_list[pos]
             elif not OPS[op](v, threshold):
                 failed[pos].append(name)
                 reasons[pos].append(f"{name} {v:.3g} (기준 {op} {threshold:g})")
     out["passed"] = [not f for f in failed]
     out["failed"] = failed
     out["reasons"] = ["; ".join(r) for r in reasons]
+    out["na_reasons"] = na_reasons
     return out
 
 
@@ -264,7 +278,7 @@ def plot_sharpe_heatmap(matrix: pd.DataFrame) -> str:
     ax.set_yticks(range(pivot.shape[0]), [str(r) for r in pivot.index])
     ax.grid(False)
     for (i, j), v in np.ndenumerate(vals):
-        ax.text(j, i, "-" if not np.isfinite(v) else f"{v:.2f}", ha="center", va="center", fontsize=8,
+        ax.text(j, i, "N/A" if not np.isfinite(v) else f"{v:.2f}", ha="center", va="center", fontsize=8,
                 color="white" if np.isfinite(v) and abs(v) > 0.7 * lim else INK)
     ax.set_title("OOS Sharpe — strategy × symbol")
     return _fig_to_b64(fig)
@@ -292,29 +306,34 @@ def plot_is_vs_oos(matrix: pd.DataFrame) -> str:
 # ---------------------------------------------------------------------------
 # 조립
 # ---------------------------------------------------------------------------
-def _num(v: Any, fmt: str) -> str:
+def _num(v: Any, fmt: str, reason: str = "") -> str:
+    """숫자 포맷. 값이 없거나 NaN/inf이면 'N/A (사유)' — 표에 nan이나 0으로 보이지 않게 한다."""
     try:
         f = float(v)
     except (TypeError, ValueError):
-        return "-"
-    return "-" if not np.isfinite(f) else format(f, fmt)
+        f = math.nan
+    if np.isfinite(f):
+        return format(f, fmt)
+    return f"N/A ({reason})" if reason else "N/A"
 
 
-def _pct(v: Any) -> str:
-    return _num(v, ".2%")
+def _pct(v: Any, reason: str = "") -> str:
+    return _num(v, ".2%", reason)
 
 
 def _fmt_board(board: pd.DataFrame) -> pd.DataFrame:
     t = board[KEY].copy()
-    t["OOS Sharpe"] = board["oos_sharpe"].map(lambda v: _num(v, ".2f"))
-    t["Sharpe 95% CI"] = [f"[{_num(a, '.2f')}, {_num(b, '.2f')}]"
-                          for a, b in zip(board["sharpe_ci_low"], board["sharpe_ci_high"])]
-    t["DSR"] = board["dsr"].map(lambda v: _num(v, ".3f"))
-    t["OOS CAGR"] = board["oos_cagr"].map(_pct)
-    t["OOS MDD"] = board["oos_mdd"].map(_pct)
-    t["거래 수"] = board["oos_trades"].map(lambda v: _num(v, ".0f"))
-    t["IS Sharpe"] = board["is_sharpe"].map(lambda v: _num(v, ".2f"))
-    t["비용(bps)"] = board["cost_bps"].map(lambda v: _num(v, "g"))
+    na = "matrix.parquet 값 없음"
+    t["OOS Sharpe"] = board["oos_sharpe"].map(lambda v: _num(v, ".2f", na))
+    t["Sharpe 95% CI"] = [f"[{a:.2f}, {b:.2f}]" if np.isfinite([a, b]).all()
+                          else _num(math.nan, "", note or "계산 불가")
+                          for a, b, note in zip(board["sharpe_ci_low"], board["sharpe_ci_high"], board["ci_note"])]
+    t["DSR"] = [_num(v, ".3f", note or "계산 불가") for v, note in zip(board["dsr"], board["dsr_note"])]
+    t["OOS CAGR"] = board["oos_cagr"].map(lambda v: _pct(v, na))
+    t["OOS MDD"] = board["oos_mdd"].map(lambda v: _pct(v, na))
+    t["거래 수"] = board["oos_trades"].map(lambda v: _num(v, ".0f", na))
+    t["IS Sharpe"] = board["is_sharpe"].map(lambda v: _num(v, ".2f", na))
+    t["비용(bps)"] = board["cost_bps"].map(lambda v: _num(v, "g", na))
     t["OOS 일수"] = board["n_obs"]
     return t
 
@@ -353,11 +372,14 @@ def _cost_section(run: RunData, run_2x: RunData | None, cost: pd.DataFrame | Non
     if unmatched.any():
         parts.append(f"<div class='warn'>한쪽 run에만 있는 조합 {int(unmatched.sum())}개 (표에 '-'로 표시)</div>")
     t = cost[KEY].copy()
-    for col, fmt in (("oos_sharpe", ".2f"), ("oos_cagr", "pct"), ("oos_mdd", "pct"), ("oos_trades", ".0f")):
+    gone = {s: cost[f"cost_bps_{s}"].isna() for s in ("1x", "2x")}  # cost_bps는 matrix 모든 행에 있다
+    for col, fmt in (("oos_sharpe", ".2f"), ("oos_cagr", ".2%"), ("oos_mdd", ".2%"), ("oos_trades", ".0f")):
         for s in ("1x", "2x"):
-            t[f"{col}_{s}"] = cost[f"{col}_{s}"].map(_pct if fmt == "pct" else (lambda v, f=fmt: _num(v, f)))
-    t["Sharpe 변화"] = cost["sharpe_change"].map(lambda v: _num(v, "+.2f"))
-    t["CAGR 변화"] = cost["cagr_change"].map(lambda v: _num(v, "+.2%"))
+            why = [f"{s} run에 조합 없음" if g else "matrix.parquet 값 없음" for g in gone[s]]
+            t[f"{col}_{s}"] = [_num(v, fmt, w) for v, w in zip(cost[f"{col}_{s}"], why)]
+    why = ["한쪽 run에 조합 없음" if g else "값 없음" for g in gone["1x"] | gone["2x"]]
+    t["Sharpe 변화"] = [_num(v, "+.2f", w) for v, w in zip(cost["sharpe_change"], why)]
+    t["CAGR 변화"] = [_num(v, "+.2%", w) for v, w in zip(cost["cagr_change"], why)]
     parts.append(f"<div class='scroll'>{_table(t, index=False)}</div>")
     return "".join(parts)
 
@@ -378,7 +400,7 @@ def _criteria_section(verdict: pd.DataFrame | None, criteria: dict[str, dict[str
     parts.append(f"<p><strong>통과 {n_pass} / {len(verdict)}</strong></p>")
     t = verdict[KEY].copy()
     for name in criteria:
-        t[name] = verdict[name].map(lambda v: _num(v, ".3g"))
+        t[name] = [_num(v, ".3g", na.get(name, "값 없음")) for v, na in zip(verdict[name], verdict["na_reasons"])]
     t["판정"] = verdict["passed"].map(lambda p: "통과" if p else "탈락")
     t["탈락 사유"] = verdict["reasons"].replace("", "-")
     order = np.argsort(~verdict["passed"].to_numpy(), kind="stable")
@@ -423,7 +445,8 @@ def build_research_report(run_id: str, cost2x_run_id: str | None = None, criteri
     parts.append("<p class='sub'>같은 전략의 종목·봉간격 조합 OOS 수익률을 공통 날짜로 정렬한 행렬에 CSCV를 적용. "
                  "PBO = 인샘플 최고 조합이 아웃오브샘플에서 중앙값 이하일 확률 (높을수록 선택 과최적화).</p>")
     pt = pbo.copy()
-    pt["pbo"] = pt["pbo"].map(lambda v: _num(v, ".3f"))
+    pt["pbo"] = [_num(v, ".3f", note or "계산 불가") for v, note in zip(pbo["pbo"], pbo["note"])]
+    pt["n_splits"] = [_num(v, ".0f", "PBO 미계산") for v in pbo["n_splits"]]
     parts.append(_table(pt.rename(columns={"n_combos": "조합 수", "n_obs": "공통 OOS 일수", "n_splits": "블록 수",
                                            "note": "비고"}), index=False))
 
