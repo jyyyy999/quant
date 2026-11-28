@@ -9,9 +9,9 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from .engine import BacktestConfig, BacktestResult, buy_and_hold, run_backtest
-from .metrics import result_metrics
-from .strategies import Strategy, get_strategy
+from ..engine import BacktestConfig, BacktestResult, buy_and_hold, run_backtest
+from ..metrics import result_metrics
+from ..strategies import Strategy, get_strategy
 
 Data = pd.DataFrame  # 단일 종목: OHLCV DataFrame / 다종목: 종가 패널
 
