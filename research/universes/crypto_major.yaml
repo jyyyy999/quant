@@ -1,0 +1,19 @@
+# crypto_major — Binance USDT-M 무기한 선물 메이저 10종
+# 심볼은 Binance USDT-M 선물 심볼이다 (BTCUSDT = BTC/USDT 무기한 선물).
+# 1d·4h OHLCV와 펀딩비를 수집한다 (스크립트 사용 시).
+name: crypto_major
+description: 크립토 메이저 10종 (Binance USDT-M 무기한 선물)
+market: futures
+intervals: [1d, 4h]
+funding: true
+symbols:
+  - BTCUSDT
+  - ETHUSDT
+  - SOLUSDT
+  - BNBUSDT
+  - XRPUSDT
+  - DOGEUSDT
+  - ADAUSDT
+  - AVAXUSDT
+  - LINKUSDT
+  - LTCUSDT

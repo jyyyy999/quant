@@ -1,0 +1,41 @@
+# 현재 구성종목 기준이라 생존편향 있음.
+# 2026-11 시점의 대형주 30개를 나열한 목록이며, 과거 시점의 지수 구성종목이 아니다.
+# 백테스트에 쓰면 그 시점에 없던 종목이 포함되고 사라진 종목은 빠지므로 생존편향이 생긴다.
+# yfinance 심볼 기준(BRK-B = BRK.B)이며, 로더는 배당·분할 수정 가격을 사용한다.
+name: us_largecap
+description: 현재 대형주 30종 (현재 구성종목 기준, 생존편향 있음)
+market: stock
+intervals: [1d]
+funding: false
+survivorship_bias: true
+symbols:
+  - AAPL
+  - MSFT
+  - NVDA
+  - AMZN
+  - GOOGL
+  - META
+  - TSLA
+  - BRK-B
+  - JPM
+  - V
+  - UNH
+  - XOM
+  - JNJ
+  - WMT
+  - MA
+  - PG
+  - ORCL
+  - HD
+  - COST
+  - ABBV
+  - BAC
+  - KO
+  - NFLX
+  - CRM
+  - CVX
+  - MRK
+  - AMD
+  - PEP
+  - TMO
+  - ADBE
