@@ -200,3 +200,14 @@ def test_invalid_criteria(tmp_path: Path):
     board = pd.DataFrame({"strategy": ["a"], "symbol": ["x"], "interval": ["1d"], "oos_sharpe": [1.0]})
     with pytest.raises(ValueError, match="알 수 없는 기준"):
         evaluate_criteria(board, pd.DataFrame({"strategy": ["a"], "pbo": [0.1]}), load_criteria(unknown))
+
+
+def test_cli_research_report(results: Path, tmp_path: Path):
+    import run as cli
+
+    out = tmp_path / "cli.html"
+    path = cli.main(["research-report", "--run-id", "run1x", "--cost2x-run-id", "run2x", "--criteria", str(CRITERIA),
+                     "--results-dir", str(results), "--out", str(out)])
+    assert path == out and out.exists()
+    with pytest.raises(SystemExit, match="matrix.parquet"):
+        cli.main(["research-report", "--run-id", "missing", "--results-dir", str(results), "--out", str(out)])

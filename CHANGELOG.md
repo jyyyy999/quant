@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **리서치 리포트 추가** (`quant/research/report.py`,
+  `python run.py research-report --run-id <id> [--cost2x-run-id <id>] --criteria research/criteria.yaml`):
+  매트릭스 run의 `matrix.parquet`와 조합별 OOS 순수익률로 단일 HTML(`reports/research/<run_id>.html`, 이미지 base64 내장)을 만든다.
+  - 리더보드: OOS Sharpe(+블록 부트스트랩 95% CI, 연율화), DSR(`n_trials` = run에서 시도한 전체 조합 수, 실패 조합 포함),
+    OOS CAGR/MDD/거래 수. 전략별 PBO(같은 전략의 종목·봉간격 조합 OOS 수익률 행렬에 CSCV).
+  - 전략 × 종목 OOS Sharpe 히트맵, IS vs OOS Sharpe 산점도, 비용 1배/2배 run 비교(비용 비율 불일치 경고).
+  - 선정 기준 YAML로 조합별 통과/탈락과 탈락 사유 표시. 계산할 수 없는 기준(예: 비용 2배 run 없음)은 탈락 처리.
+    예시 기준 파일: `tests/fixtures/criteria.yaml`.
 - `quant.research.robustness`에 DSR, CSCV 기반 PBO, Sharpe 신뢰구간, 거래 순서 셔플, 국면별 성과 지표를 추가했다.
   `quant.research`를 패키지로 전환했으며 기존 리서치 함수는 같은 경로에서 import할 수 있다.
 - **리서치 매트릭스 실행기 추가** (`quant/research/matrix.py`, `python run.py research --config research/configs/example.yaml`):
