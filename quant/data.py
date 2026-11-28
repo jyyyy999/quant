@@ -1,9 +1,12 @@
 """데이터 로더.
 
-모든 로더는 동일한 형식을 반환한다:
+OHLCV 로더는 모두 동일한 형식을 반환한다:
     - index  : UTC tz-aware DatetimeIndex (바 시작 시각), 오름차순, 중복 없음
     - columns: open, high, low, close, volume (float)
     - df.attrs["market"]: "crypto" 또는 "stock" (연율화 기준에 사용)
+
+펀딩비 로더(`load_binance_funding`)는 정산 시각 인덱스와 funding_rate(필요 시 mark_price)
+컬럼을 반환한다. 캐시는 data/*.parquet(pyarrow)이며, 마지막 봉/정산 이후분만 증분 갱신한다.
 """
 
 from __future__ import annotations
@@ -20,15 +23,19 @@ import pandas as pd
 
 OHLCV = ["open", "high", "low", "close", "volume"]
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+CACHE_SUFFIX = ".parquet"
 
 BINANCE_ENDPOINTS = {
     # USDT-M 선물 (fapi) / 현물 (api). 공개 엔드포인트라 API 키 불필요.
     "futures": ("https://fapi.binance.com/fapi/v1/klines", 1500),
     "spot": ("https://api.binance.com/api/v3/klines", 1000),
 }
+BINANCE_MARKETS = tuple(BINANCE_ENDPOINTS)
 BINANCE_INTERVALS = {
     "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w", "1M",
 }
+BINANCE_FUNDING_URL = "https://fapi.binance.com/fapi/v1/fundingRate"
+BINANCE_FUNDING_LIMIT = 1000
 
 
 # ---------------------------------------------------------------------------
@@ -69,12 +76,23 @@ def normalize_ohlcv(df: pd.DataFrame, market: str) -> pd.DataFrame:
     return out
 
 
-def _filter_dates(df: pd.DataFrame, start: str | None, end: str | None) -> pd.DataFrame:
+def _utc_timestamp(value: str | pd.Timestamp | None) -> pd.Timestamp | None:
+    """문자열/naive/aware Timestamp를 UTC tz-aware Timestamp로 변환한다. 빈 문자열은 None."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    ts = pd.Timestamp(value)
+    return ts.tz_localize("UTC") if ts.tz is None else ts.tz_convert("UTC")
+
+
+def _filter_dates(df: pd.DataFrame, start: str | pd.Timestamp | None,
+                  end: str | pd.Timestamp | None) -> pd.DataFrame:
     attrs = dict(df.attrs)
-    if start:
-        df = df[df.index >= pd.Timestamp(start, tz="UTC")]
-    if end:
-        df = df[df.index < pd.Timestamp(end, tz="UTC")]
+    start_ts = _utc_timestamp(start)
+    end_ts = _utc_timestamp(end)
+    if start_ts is not None:
+        df = df[df.index >= start_ts]
+    if end_ts is not None:
+        df = df[df.index < end_ts]
     df = df.copy()
     df.attrs.update(attrs)
     return df
@@ -82,17 +100,18 @@ def _filter_dates(df: pd.DataFrame, start: str | None, end: str | None) -> pd.Da
 
 def _cache_path(name: str) -> Path:
     safe = name.replace("/", "-").replace("^", "")
-    return DATA_DIR / f"{safe}.csv"
+    return DATA_DIR / f"{safe}{CACHE_SUFFIX}"
 
 
 def _read_cache(path: Path, market: str) -> pd.DataFrame:
-    df = pd.read_csv(path, index_col=0, parse_dates=True)
-    return normalize_ohlcv(df, market)
+    """parquet 캐시를 읽어 OHLCV 형식으로 정규화한다."""
+    return normalize_ohlcv(pd.read_parquet(path), market)
 
 
 def _write_cache(df: pd.DataFrame, path: Path) -> None:
+    """OHLCV/펀딩비 DataFrame을 parquet으로 저장한다 (attrs는 parquet에 보존되지 않음)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(path)
+    df.to_parquet(path, index=True)
 
 
 # ---------------------------------------------------------------------------
@@ -140,8 +159,10 @@ def fetch_binance(
     if interval not in BINANCE_INTERVALS:
         raise ValueError(f"Binance 미지원 interval: {interval}")
     url, limit = BINANCE_ENDPOINTS[market]
-    start_ms = int(pd.Timestamp(start, tz="UTC").timestamp() * 1000) if start else 0
-    end_ms = int(pd.Timestamp(end, tz="UTC").timestamp() * 1000) if end else None
+    start_ts = _utc_timestamp(start)
+    end_ts = _utc_timestamp(end)
+    start_ms = int(start_ts.timestamp() * 1000) if start_ts is not None else 0
+    end_ms = int(end_ts.timestamp() * 1000) if end_ts is not None else None
 
     rows: list[list] = []
     cursor = start_ms
@@ -169,8 +190,38 @@ def fetch_binance(
     )
     now_ms = int(time.time() * 1000)
     raw = raw[raw["close_time"].astype("int64") < now_ms]  # 미마감 바 제거
+    if raw.empty:
+        raise RuntimeError(f"Binance에서 마감된 데이터 없음: {symbol} {interval} ({market})")
     raw.index = pd.to_datetime(raw["open_time"].astype("int64"), unit="ms", utc=True)
     return normalize_ohlcv(raw[OHLCV], market="crypto")
+
+
+def _update_binance_cache(
+    df: pd.DataFrame,
+    symbol: str,
+    interval: str,
+    market: str,
+    path: Path,
+    end: str | pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """캐시의 마지막 봉 *이후*만 요청해 parquet 캐시를 증분 갱신한다.
+
+    마지막 봉의 다음 봉이 아직 마감 전일 수 있으므로, 마지막 봉이 두 바 간격보다
+    최근이면 요청하지 않는다. 실제 미마감 바 제거는 fetch_binance가 담당한다.
+    """
+    if df.empty:
+        return df
+    step = interval_to_timedelta(interval)
+    last = df.index[-1]
+    end_ts = _utc_timestamp(end)
+    if end_ts is not None and last + step >= end_ts:
+        return df  # 캐시가 요청 구간의 끝을 이미 덮고 있음
+    if last + 2 * step >= pd.Timestamp.now(tz="UTC"):
+        return df
+    new = fetch_binance(symbol, interval, market, start=last + step, end=end)
+    merged = normalize_ohlcv(pd.concat([df, new]), "crypto")
+    _write_cache(merged, path)
+    return merged
 
 
 def load_binance(
@@ -182,20 +233,15 @@ def load_binance(
     use_cache: bool = True,
     refresh: bool = False,
 ) -> pd.DataFrame:
-    """캐시(data/*.csv)를 우선 사용하고, 없거나 refresh=True면 전체 이력을 받아 저장한다.
+    """parquet 캐시(data/*.parquet)를 우선 사용하고, 없거나 refresh=True면 전체 이력을 받아 저장한다.
 
-    캐시가 있으면 마지막 바 이후분만 추가로 받아 갱신한다(증분 업데이트).
+    캐시가 있으면 마지막 봉 이후분만 추가로 받아 갱신한다(증분 업데이트).
     """
     path = _cache_path(f"binance_{market}_{symbol.upper()}_{interval}")
     if use_cache and path.exists() and not refresh:
         df = _read_cache(path, "crypto")
         try:
-            step = interval_to_timedelta(interval)
-            nxt = (df.index[-1] + step).strftime("%Y-%m-%d %H:%M:%S")
-            if df.index[-1] + 2 * step < pd.Timestamp.now(tz="UTC"):
-                new = fetch_binance(symbol, interval, market, start=nxt)
-                df = normalize_ohlcv(pd.concat([df, new]), "crypto")
-                _write_cache(df, path)
+            df = _update_binance_cache(df, symbol, interval, market, path, end)
         except RuntimeError as e:  # 네트워크 불가 시 캐시만 사용
             print(f"[data] 증분 업데이트 실패, 캐시 사용: {e}")
     else:
@@ -203,6 +249,167 @@ def load_binance(
         if use_cache:
             _write_cache(df, path)
     df.attrs["market"] = "crypto"
+    return _filter_dates(df, start, end)
+
+
+# ---------------------------------------------------------------------------
+# Binance 펀딩비 (fapi/v1/fundingRate)
+# ---------------------------------------------------------------------------
+def _empty_funding() -> pd.DataFrame:
+    idx = pd.DatetimeIndex([], tz="UTC", name="time")
+    out = pd.DataFrame({"funding_rate": pd.Series(dtype=float)}, index=idx)
+    out.attrs["market"] = "crypto"
+    return out
+
+
+def _normalize_funding(df: pd.DataFrame, symbol: str | None = None) -> pd.DataFrame:
+    """펀딩비 API 응답/캐시를 UTC 정산시각 인덱스 + funding_rate(, mark_price)로 정규화한다."""
+    out = df.copy()
+    if "fundingTime" in out.columns:
+        out.index = pd.to_datetime(out["fundingTime"].astype("int64"), unit="ms", utc=True)
+        out = out.drop(columns=["fundingTime"])
+    else:
+        idx = pd.DatetimeIndex(out.index)
+        idx = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
+        out.index = idx
+    out = out.rename(columns={"fundingRate": "funding_rate", "markPrice": "mark_price"})
+    if "funding_rate" not in out.columns:
+        raise ValueError("펀딩비 데이터에 fundingRate/funding_rate 컬럼이 없습니다")
+    cols = ["funding_rate"] + (["mark_price"] if "mark_price" in out.columns else [])
+    out = out[cols].copy()
+    for col in cols:
+        out[col] = pd.to_numeric(out[col], errors="coerce")
+    out = out.dropna(subset=["funding_rate"])
+    out.index.name = "time"
+    out = out[~out.index.duplicated(keep="last")].sort_index()
+    out.attrs["market"] = "crypto"
+    if symbol:
+        out.attrs["symbol"] = symbol.upper()
+    return out
+
+
+def _read_funding_cache(path: Path, symbol: str) -> pd.DataFrame:
+    return _normalize_funding(pd.read_parquet(path), symbol)
+
+
+def _fetch_binance_funding(
+    symbol: str,
+    start: str | pd.Timestamp | None = None,
+    end: str | pd.Timestamp | None = None,
+    limit: int = BINANCE_FUNDING_LIMIT,
+    sleep: float = 0.25,
+) -> pd.DataFrame:
+    """펀딩비를 받아 정규화한다. 결과가 없으면 빈 DataFrame을 반환한다(내부용).
+
+    Binance는 startTime=0을 "지정 안 함"으로 취급해 최신 펀딩만 주므로,
+    start가 없으면 1ms부터 순방향으로 페이지네이션해 전체 이력을 받는다.
+    """
+    if not 1 <= limit <= BINANCE_FUNDING_LIMIT:
+        raise ValueError(f"limit은 1~{BINANCE_FUNDING_LIMIT} 사이여야 합니다")
+    start_ts = _utc_timestamp(start)
+    end_ts = _utc_timestamp(end)
+    start_ms = int(start_ts.timestamp() * 1000) if start_ts is not None else None
+    end_ms = int(end_ts.timestamp() * 1000) if end_ts is not None else None
+
+    rows: list[dict] = []
+    cursor = start_ms if start_ms is not None and start_ms > 0 else 1
+    while True:
+        params = {"symbol": symbol.upper(), "limit": limit, "startTime": cursor}
+        if end_ms is not None:
+            params["endTime"] = end_ms - 1
+        batch = _http_get_json(BINANCE_FUNDING_URL, params)
+        if not batch:
+            break
+        rows.extend(batch)
+        last = int(batch[-1]["fundingTime"])
+        if len(batch) < limit or (end_ms is not None and last >= end_ms):
+            break
+        if last < cursor:  # API가 startTime을 무시해 전진하지 않으면 무한 루프 방지
+            break
+        cursor = last + 1
+        time.sleep(sleep)
+
+    if not rows:
+        return _empty_funding()
+    out = _normalize_funding(pd.DataFrame(rows), symbol)
+    if start_ts is not None:
+        out = out[out.index >= start_ts]
+    if end_ts is not None:
+        out = out[out.index < end_ts]
+    out.attrs["market"] = "crypto"
+    if symbol:
+        out.attrs["symbol"] = symbol.upper()
+    return out
+
+
+def fetch_binance_funding(
+    symbol: str,
+    start: str | None = None,
+    end: str | None = None,
+    limit: int = BINANCE_FUNDING_LIMIT,
+    sleep: float = 0.25,
+) -> pd.DataFrame:
+    """Binance USDT-M 펀딩비 히스토리를 받아온다 (fapi/v1/fundingRate).
+
+    - index  : UTC tz-aware DatetimeIndex (펀딩 정산 시각), 오름차순, 중복 없음
+    - columns: funding_rate (float, 0.0001 = 0.01%), markPrice가 있으면 mark_price
+    - start가 없으면 가장 이른 시점부터 순방향으로 전체 이력을 페이지네이션한다.
+    - end는 미포함(exclusive).
+    """
+    out = _fetch_binance_funding(symbol, start=start, end=end, limit=limit, sleep=sleep)
+    if out.empty:
+        raise RuntimeError(f"Binance 펀딩비 데이터 없음: {symbol}")
+    return out
+
+
+def _update_funding_cache(
+    df: pd.DataFrame,
+    symbol: str,
+    path: Path,
+    end: str | pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """캐시의 마지막 정산 시각 *이후*만 요청해 parquet 캐시를 증분 갱신한다."""
+    if df.empty:
+        return df
+    end_ts = _utc_timestamp(end)
+    if end_ts is not None and df.index[-1] >= end_ts:
+        return df
+    new = _fetch_binance_funding(symbol, start=df.index[-1] + pd.Timedelta(milliseconds=1), end=end)
+    if new.empty:
+        return df
+    merged = _normalize_funding(pd.concat([df, new]), symbol)
+    _write_cache(merged, path)
+    return merged
+
+
+def load_binance_funding(
+    symbol: str,
+    start: str | None = None,
+    end: str | None = None,
+    use_cache: bool = True,
+    refresh: bool = False,
+) -> pd.DataFrame:
+    """펀딩비 히스토리를 parquet 캐시와 함께 로드한다.
+
+    캐시가 있으면 마지막 정산 이후분만 추가로 받아 갱신한다(증분 업데이트).
+    캐시가 없으면 전체 이력을 받아 저장하고, start/end는 반환 시점에 필터링한다.
+    """
+    path = _cache_path(f"binance_funding_{symbol.upper()}")
+    if use_cache and path.exists() and not refresh:
+        df = _read_funding_cache(path, symbol)
+        try:
+            df = _update_funding_cache(df, symbol, path, end)
+        except RuntimeError as e:  # 네트워크 불가 시 캐시만 사용
+            print(f"[data] 펀딩비 증분 업데이트 실패, 캐시 사용: {e}")
+    else:
+        # 캐시를 만들 때는 전체 이력을 저장해 이후 구간 요청도 캐시로 처리한다.
+        if use_cache:
+            df = fetch_binance_funding(symbol)
+            _write_cache(df, path)
+        else:
+            df = fetch_binance_funding(symbol, start=start, end=end)
+    df.attrs["market"] = "crypto"
+    df.attrs["symbol"] = symbol.upper()
     return _filter_dates(df, start, end)
 
 
@@ -233,7 +440,7 @@ def fetch_yfinance(symbol: str, interval: str = "1d", start: str | None = None,
 def load_yfinance(symbol: str, interval: str = "1d", start: str | None = None,
                   end: str | None = None, use_cache: bool = True,
                   refresh: bool = False, max_age_hours: float = 12.0) -> pd.DataFrame:
-    """yfinance 로더 + CSV 캐시. 캐시가 max_age_hours보다 오래되면 다시 받는다."""
+    """yfinance 로더 + parquet 캐시. 캐시가 max_age_hours보다 오래되면 다시 받는다."""
     path = _cache_path(f"yfinance_{symbol.upper()}_{interval}")
     fresh = path.exists() and (time.time() - path.stat().st_mtime) < max_age_hours * 3600
     if use_cache and fresh and not refresh:
@@ -351,4 +558,58 @@ def closes_panel(frames: dict[str, pd.DataFrame]) -> pd.DataFrame:
     panel = pd.DataFrame({s: f["close"] for s, f in frames.items()}).sort_index()
     market = next(iter(frames.values())).attrs.get("market", "stock")
     panel.attrs["market"] = market
+    return panel
+
+
+def load_universe(
+    symbols: list[str],
+    interval: str = "1d",
+    market: str = "futures",
+    start: str | None = None,
+    end: str | None = None,
+    use_cache: bool = True,
+    refresh: bool = False,
+) -> pd.DataFrame:
+    """여러 종목을 한 번에 로드해 종가 패널(컬럼=종목)로 반환한다.
+
+    market:
+        - "futures" / "spot": Binance OHLCV (`load_binance`)
+        - "stock": yfinance OHLCV (`load_yfinance`)
+    심볼은 공백 제거·대문자화하며, 중복은 처음 등장한 순서만 남긴다.
+    상장 전 구간은 NaN으로 유지된다.
+    """
+    if isinstance(symbols, str):
+        raise TypeError("symbols는 문자열이 아니라 심볼 리스트여야 합니다")
+    if not symbols:
+        raise ValueError("symbols가 비어 있습니다")
+    normalized: list[str] = []
+    for raw in symbols:
+        if not isinstance(raw, str):
+            raise TypeError("각 심볼은 문자열이어야 합니다")
+        symbol = raw.strip().upper()
+        if not symbol:
+            raise ValueError("빈 심볼이 있습니다")
+        if symbol not in normalized:
+            normalized.append(symbol)
+
+    frames: dict[str, pd.DataFrame] = {}
+    if market in BINANCE_MARKETS:
+        for symbol in normalized:
+            try:
+                frames[symbol] = load_binance(symbol, interval, market, start, end, use_cache, refresh)
+            except Exception as e:
+                raise RuntimeError(f"{symbol} 로드 실패: {e}") from e
+        asset_market = "crypto"
+    elif market == "stock":
+        for symbol in normalized:
+            try:
+                frames[symbol] = load_yfinance(symbol, interval, start, end, use_cache, refresh)
+            except Exception as e:
+                raise RuntimeError(f"{symbol} 로드 실패: {e}") from e
+        asset_market = "stock"
+    else:
+        raise ValueError("market은 'futures', 'spot', 'stock' 중 하나여야 합니다")
+
+    panel = closes_panel(frames)
+    panel.attrs["market"] = asset_market
     return panel

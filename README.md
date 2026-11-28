@@ -20,7 +20,7 @@ Python 3.10 이상을 권장합니다 (3.12에서 테스트됨).
 
 ```
 quant/
-  data.py          데이터 로더 (Binance 선물/현물, yfinance, CSV, 합성 데이터) + CSV 캐시
+  data.py          데이터 로더 (Binance 선물/현물·펀딩비, yfinance, CSV, 합성 데이터) + parquet 캐시
   engine.py        벡터화 백테스트 엔진 (shift(1) 체결, 수수료·슬리피지·보유비용, 거래 목록)  ⚠️ 공개 API
   metrics.py       성과 지표 (CAGR, Sharpe, Sortino, MDD, Calmar, 승률, PF ...)              ⚠️ 공개 API
   indicators.py    전략 공유 지표 (RSI, 상태기계)
@@ -59,6 +59,20 @@ python run.py backtest --source yfinance --strategy xsec_momentum --symbols XLK,
 ```
 
 리포트는 기본적으로 `reports/<명령>_<소스>_<심볼>_<간격>_<전략>.html`에 저장됩니다 (`--out`으로 변경).
+
+### 데이터 로더 (Python)
+
+```python
+import quant.data as qd
+
+# 여러 종목을 한 번에 종가 패널로 로드 (Binance 선물/현물, yfinance)
+panel = qd.load_universe(["BTCUSDT", "ETHUSDT"], interval="4h", market="futures")
+
+# Binance USDT-M 펀딩비 히스토리 (엔진 연동은 아직 없음)
+funding = qd.load_binance_funding("BTCUSDT")
+```
+
+OHLCV 캐시는 `data/*.parquet`에 저장되며, 마지막 봉 이후분만 증분 갱신합니다.
 
 ### 주요 옵션
 

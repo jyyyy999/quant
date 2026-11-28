@@ -3,6 +3,23 @@
 ## Unreleased
 
 - **포트폴리오 백테스트 추가** (`quant/portfolio.py`, `python run.py portfolio`): 종가 패널 × 여러 전략을 균등/역변동성/리스크 패리티 배분과 일/주/월 리밸런싱으로 합쳐 엔진(비용 반영)에서 실행. high/low가 필요한 전략(donchian)은 종가 채널 변형으로 실행되며 경고/리포트에 표시.
+- **데이터 계층 개선** (`quant/data.py`): parquet 캐시(증분 갱신), `load_universe`, Binance 펀딩비 로더 추가.
+
+### 데이터 (`quant/data.py`)
+- **캐시 포맷 CSV → parquet**: `data/*.parquet`에 저장하며 `pyarrow`를 사용한다. 기존 로더 공개 시그니처는 그대로 유지.
+  - `load_binance`는 캐시의 마지막 봉 + 1바부터만 요청하는 증분 갱신을 유지하고, 미마감 봉은 계속 제외한다.
+  - `load_yfinance`도 parquet 캐시를 사용한다.
+- **`load_universe(symbols, ...)` 추가**: 여러 심볼을 한 번에 로드해 종가 패널(컬럼=심볼)로 반환.
+  - `market="futures"|"spot"` → Binance, `market="stock"` → yfinance. 심볼 정규화·중복 제거, 상장 전 구간 NaN 유지.
+- **Binance 펀딩비 로더 추가**: `fetch_binance_funding` / `load_binance_funding` (`fapi/v1/fundingRate`).
+  - 정산 시각 UTC 인덱스, `funding_rate`(0.0001 = 0.01%), `mark_price`(있을 때) 컬럼. `start`가 없으면 가장 이른 시점부터 전체 이력을 페이지네이션한다.
+  - 로더와 테스트만 추가했고 엔진/성과 계산에는 연동하지 않았다.
+
+### 테스트 / 문서
+- `tests/test_data_cache.py`: parquet 왕복, yfinance 캐시, Binance 증분 요청 시작점, 미마감 봉 제외.
+- `tests/test_data_universe.py`: Binance/yfinance 유니버스 패널, 입력 검증, 캐시 파일 생성.
+- `tests/test_funding.py`: 정규화·중복 제거, 순방향 페이지네이션, 증분 캐시, 기간 필터 (`network` 마커 1건).
+- `requirements.txt`에 `pyarrow>=14.0` 추가, README 캐시/로더 설명 갱신.
 
 ## 0.2.0 — 0단계: 엔진 검증 & 인터페이스 고정 (2026-11-28)
 
