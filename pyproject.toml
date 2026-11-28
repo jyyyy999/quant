@@ -1,0 +1,27 @@
+[project]
+name = "quant-lab"
+version = "0.2.0"
+description = "Backtesting & strategy research toolkit (no live trading)"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "network: 네트워크(Binance/yfinance)가 필요한 테스트. CI에서는 -m \"not network\"로 제외",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = [".venv", "data", "reports"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = [
+    "E741",   # 짧은 변수명 l 등 허용
+    "B905",   # zip(strict=) 강제하지 않음
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]

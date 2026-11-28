@@ -1,0 +1,201 @@
+# quant-lab
+
+크립토(Binance)와 미국 주식(yfinance)을 대상으로 하는 **백테스트 & 전략 리서치** 프로젝트입니다.
+실거래·주문 실행 기능은 없으며, 앞으로도 범위에 포함하지 않습니다.
+
+> ⚠️ 과거 성과 ≠ 미래 수익. 백테스트 결과는 생존편향·과최적화·비용 가정에 크게 좌우됩니다.
+> 이 저장소의 어떤 수치도 투자 권유가 아닙니다.
+
+## 설치
+
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate   /  macOS·Linux: source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+Python 3.10 이상을 권장합니다 (3.12에서 테스트됨).
+
+## 구조
+
+```
+quant/
+  data.py          데이터 로더 (Binance 선물/현물, yfinance, CSV, 합성 데이터) + CSV 캐시
+  engine.py        벡터화 백테스트 엔진 (shift(1) 체결, 수수료·슬리피지·보유비용, 거래 목록)  ⚠️ 공개 API
+  metrics.py       성과 지표 (CAGR, Sharpe, Sortino, MDD, Calmar, 승률, PF ...)              ⚠️ 공개 API
+  indicators.py    전략 공유 지표 (RSI, 상태기계)
+  strategies/
+    base.py        Strategy 인터페이스 + @register + 레지스트리                              ⚠️ 공개 API
+    __init__.py    폴더 내 전략 모듈 자동 import (pkgutil)
+    sma_cross.py, donchian.py, rsi_reversion.py, bollinger.py, ts_momentum.py, xsec_momentum.py
+  research.py      그리드 서치, 워크포워드, 비용 민감도
+  report.py        단일 HTML 리포트 (이미지 base64 내장)
+run.py             CLI (backtest / optimize / walkforward)
+tests/             pytest (계약, 룩어헤드, 비용, 연율화, 공개 API, 실제 데이터[network])
+data/              다운로드 캐시 (git 제외)
+reports/           생성된 리포트
+```
+
+병렬 작업 규칙은 [CONTRIBUTING.md](CONTRIBUTING.md), 변경 이력과 엔진 검증 결과는 [CHANGELOG.md](CHANGELOG.md) 참고.
+
+## 사용법
+
+```bash
+# 1) 단일 백테스트: BTCUSDT 4시간봉, SMA 교차
+python run.py backtest --source binance --symbol BTCUSDT --interval 4h --strategy sma_cross --param fast=20 --param slow=100 --fee-bps 4
+
+# 2) 그리드 서치(인샘플): SPY 돈치안 돌파
+python run.py optimize --source yfinance --symbol SPY --strategy donchian --grid entry=20,55,100 --grid exit=10,20
+
+# 3) 워크포워드: SOLUSDT 시계열 모멘텀 (학습 730일 / 검증 180일)
+python run.py walkforward --source binance --symbol SOLUSDT --strategy ts_momentum --train 730 --test 180
+
+# 오프라인: 합성 데이터 / CSV
+python run.py backtest --source synthetic --strategy bollinger --param period=20 --param k=2
+python run.py backtest --source csv --csv-path my.csv --asset-class stock --strategy rsi_reversion
+
+# 크로스섹션 모멘텀 (주식 전용, 다종목)
+python run.py backtest --source yfinance --strategy xsec_momentum --symbols XLK,XLF,XLE,XLV,XLI,XLY,XLP,XLU,XLB --param top_n=3
+```
+
+리포트는 기본적으로 `reports/<명령>_<소스>_<심볼>_<간격>_<전략>.html`에 저장됩니다 (`--out`으로 변경).
+
+### 주요 옵션
+
+| 옵션 | 설명 |
+|---|---|
+| `--source` | `binance` / `yfinance` / `csv` / `synthetic` |
+| `--binance-market` | `futures`(USDT-M, 기본) / `spot` |
+| `--interval` | `1h`, `4h`, `1d`, `1w` … (yfinance는 4h 미지원) |
+| `--start`, `--end` | 기간 필터 (UTC, end 미포함) |
+| `--param k=v` | 전략 파라미터 (반복) |
+| `--grid k=v1,v2` | 그리드 값 (optimize / walkforward) |
+| `--constraint "fast < slow"` | 그리드 제약식 (생략 시 전략 기본 제약) |
+| `--metric` | 파라미터 선택 기준 (기본 `sharpe`) |
+| `--fee-bps`, `--slippage-bps` | 편도 수수료 / 슬리피지 |
+| `--holding-cost`, `--holding-side` | 연율 보유비용(펀딩·대차)과 부과 방향(both/long/short) |
+| `--leverage` | \|포지션\| 상한 (기본 1). `max_leverage` 파라미터가 있는 전략은 그 값 사용 |
+| `--refresh` / `--no-cache` | 캐시 무시 재다운로드 / 캐시 미사용 |
+
+### 기본 비용 가정 (CLI 인자로 변경 가능)
+
+| 시장 | 수수료 | 슬리피지 | 보유비용 |
+|---|---|---|---|
+| Binance 선물 | 4 bps | 1 bps | 연 10% × \|포지션\| (평균 펀딩 근사, 롱·숏 모두 부과 — 보수적 가정) |
+| Binance 현물 | 10 bps | 1 bps | 없음 |
+| 미국 주식 | 1 bps | 1 bps | 숏 포지션에만 연 1% (대차비용) |
+
+## 설계 원칙
+
+### 룩어헤드 방지
+- 전략은 바 t **종가까지**의 정보로 목표 포지션 `target[t]`를 낸다.
+- 엔진이 `position = target.shift(1)` 처리 → 바 t 종가에 체결, **바 t+1 수익부터** 반영.
+- 전략 코드는 인과적 연산(rolling, ewm(adjust=False), 순차 상태기계)만 사용한다.
+- `tests/test_strategies_contract.py`(모든 등록 전략에 자동 적용)와 `tests/test_lookahead.py`(엔진)가 다음을 검증한다:
+  - 바 k 이후 가격을 (위/아래로) 바꿔도 바 k까지의 포지션·수익률·자산곡선이 동일
+  - 데이터를 여러 지점에서 잘라도 그 지점까지의 신호가 동일
+  - 엔진 단위: `target[t]` 변경은 `t+1` 이후 수익률에만 영향
+  - 테스트 자체의 검출력 확인: `shift(-1)`·전체 표본 z-score를 쓰는 누수 전략을 검사가 잡아내는지 자동 테스트
+
+### 비용
+- 거래비용 = 회전율 `|Δposition|` × (수수료 + 슬리피지). 0→1→0 왕복은 정확히 2×(수수료+슬리피지) (테스트로 검증).
+- 보유비용 = 연율 / 연간 바 수 × |포지션| (방향 선택 가능).
+
+### 연율화
+- 크립토 365일(24/7): 1h=8760, 4h=2190, 1d=365. 주식 일봉 252.
+- 주식 장중은 252 × 실제 거래일당 바 수 (yfinance 1h는 하루 7개 → 1764). 바 간격/인덱스에서 자동 계산.
+
+### 단순화 가정 (결과 해석 시 유의)
+- 체결가 = 신호 바 종가 + 슬리피지. 시장 충격, 부분 체결, 호가 공백, 강제청산, 세금은 미반영.
+- 목표 비중이 그대로면 거래가 없다고 본다 (가격 변동에 따른 비중 드리프트 재조정 비용 무시).
+  레버리지 >1 또는 다종목 동일비중 전략에서는 이 가정이 성과를 약간 낙관적으로 만든다.
+- Buy & Hold는 비용 없이 첫 바 종가 진입. 다종목은 가용 종목 동일비중(매 바 리밸런싱).
+- 거래별 수익률은 포지션 크기와 무관한 '단위 노출' 기준 (진입·청산 비용 포함).
+- Binance 선물 데이터는 상장 이후만 존재 (BTCUSDT 선물 2019-09~). 현물이 더 길다(`--binance-market spot`).
+- 크로스섹션 모멘텀의 종목 리스트를 *현재 살아있는* 종목으로 고르면 생존편향이 생긴다.
+
+## 전략
+
+| 이름 | 파라미터 (기본값) | 설명 |
+|---|---|---|
+| `sma_cross` | fast=20, slow=100, allow_short=False | 단기 SMA > 장기 SMA면 롱 |
+| `donchian` | entry=55, exit=20, allow_short=False | 직전 entry일 고가 돌파 진입, 직전 exit일 저가 이탈 청산 (터틀) |
+| `rsi_reversion` | period=14, lower=30, upper=70, exit_level=50 | RSI 과매도 진입, 중립 복귀 청산 |
+| `bollinger` | period=20, k=2.0 | 하단 밴드 이탈 진입, 중심선 회복 청산 |
+| `ts_momentum` | lookback=90, target_vol=0.4, max_leverage=2.0, vol_window=30 | 시계열 모멘텀 방향 × 변동성 타기팅 크기 |
+| `xsec_momentum` | lookback=252, skip=21, top_n=3 | (주식 전용) 매월 첫 거래일 모멘텀 상위 N 동일비중 |
+
+### 새 전략 추가
+
+`quant/strategies/<name>.py` **파일 하나만** 추가하면 된다. `__init__.py`가 자동으로 import 하므로 다른 파일은 수정하지 않는다.
+
+```python
+from __future__ import annotations
+
+import pandas as pd
+
+from .base import Strategy, register
+
+
+@register
+class MyStrategy(Strategy):
+    name = "my_strategy"
+    default_params = {"window": 20}
+    param_grid = {"window": [10, 20, 50]}        # 선택: optimize/walkforward 기본 그리드
+    param_constraint = None                      # 선택: 예 "fast < slow"
+
+    @property
+    def warmup_bars(self) -> int:                # 처음 몇 바는 이력 부족으로 0
+        return int(self.p("window")) - 1
+
+    def generate(self, df: pd.DataFrame) -> pd.Series:
+        # 바 t 종가까지의 정보만 사용! shift(1)은 엔진이 한다.
+        ma = df["close"].rolling(int(self.p("window"))).mean()
+        return (df["close"] > ma).astype(float).where(ma.notna(), 0.0)
+```
+
+추가 즉시 CLI `--strategy my_strategy`에서 쓸 수 있고, `tests/test_strategies_contract.py`가 자동으로
+인덱스·NaN·값 범위·워밍업·룩어헤드(랜덤 미래 가격 교란/절단)·엔진 실행을 검사한다. 자세한 계약은 `quant/strategies/base.py`.
+
+## 리서치 도구
+
+- **그리드 서치** (`optimize`): 조합별 지표 표, 제약식 지원. 결과는 *인샘플*이라 낙관적이다.
+- **워크포워드** (`walkforward`): 롤링 학습/검증 창. 학습 구간에서 최고 파라미터 선택 → 검증 구간에만 적용 →
+  OOS 구간을 이어붙여 평가. 검증 구간 지표 워밍업에는 그 이전 데이터를 사용한다(미래 데이터 아님).
+- **과최적화 점검**: 파라미터 히트맵, 창별 IS vs OOS Sharpe 비교, 수수료+슬리피지 2배·3배 민감도.
+
+## 리포트
+
+단일 HTML 파일(외부 의존 없음): 로그 자산곡선 vs B&H, 드로다운, 포지션, 월별 수익률 히트맵,
+지표 비교표, 거래 목록, (optimize) 그리드 히트맵, (walkforward) IS vs OOS 차트, 비용 민감도.
+
+### 예시 리포트 (reports/)
+
+조정하지 않은 교과서적 기본 파라미터로 생성한 예시입니다. 최적화하지 않았으며, 특정 전략의 우월성을 보여주려는 것이 아닙니다.
+수치는 생성 시점(2026-11-28) 데이터 기준이며 재실행 시 달라질 수 있습니다.
+
+- `reports/backtest_binance_BTCUSDT_1d_sma_cross.html` — BTCUSDT 선물 일봉, SMA 20/100, 2019-09 ~ 2026-11
+- `reports/backtest_yfinance_SPY_1d_donchian.html` — SPY 일봉(배당 수정), 돈치안 55/20, 1993-01 ~ 2026-11
+
+| | BTCUSDT SMA 20/100 | BTC B&H | SPY 돈치안 55/20 | SPY B&H |
+|---|---|---|---|---|
+| CAGR | 16.7% | 27.5% | 2.4% | 10.6% |
+| 연변동성 | 44.0% | 60.0% | 9.0% | 18.6% |
+| Sharpe | 0.58 | 0.71 | 0.31 | 0.64 |
+| MDD | -57.7% | -76.7% | -37.4% | -55.2% |
+| 노출도 | 55% | 100% | 49% | 100% |
+| 거래 수 | 14 | 1 | 84 | 1 |
+
+두 예시 모두 비용 차감 후 Sharpe·CAGR이 Buy & Hold보다 낮았고, 대신 노출도·변동성·MDD가 작았습니다.
+
+## 테스트 / 린트
+
+```bash
+pip install -r requirements-dev.txt
+ruff check .
+python -m pytest -q                    # 전체 (실제 데이터 검증 포함, 네트워크 또는 data/ 캐시 필요)
+python -m pytest -q -m "not network"   # CI와 동일: 합성 데이터만, 오프라인
+```
+
+네트워크가 필요한 테스트는 `@pytest.mark.network`로 표시되어 있고, 다운로드가 안 되면 skip 된다.
+CI(`.github/workflows/ci.yml`)는 Python 3.11/3.12에서 ruff와 `pytest -m "not network"`를 실행한다.

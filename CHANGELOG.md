@@ -1,0 +1,53 @@
+# CHANGELOG
+
+## 0.2.0 — 0단계: 엔진 검증 & 인터페이스 고정 (2026-11-28)
+
+### 엔진 검증 결과 (실제 데이터)
+- BTCUSDT 1d (Binance USDT-M 선물, 2019-09-08 ~ 2026-11-27, 2,638 바),
+  SPY 1d (yfinance 배당 수정, 1993-01-29 ~ 2026-11-27, 8,516 바)
+  - 상시 롱(포지션=1, 비용 0) 총수익률 = 마지막 종가/첫 종가 − 1: 상대오차 ≤ 1e-14 (부동소수점 수준 일치)
+    - BTC 4.763600128180 vs 4.763600128180, SPY 29.279151427619 vs 29.279151427618
+  - SMA 20/100, 수수료 0 vs 10bps: 가격 손익(gross) 완전 동일, Σ거래비용 = 거래 수 × 왕복비용 정확히 일치
+    - BTC 14건 × 20bps = 0.0280, SPY 48건 × 20bps = 0.0960
+    - 복리 최종자산 비율은 (1−c)^회전율과 2차 항 수준만 차이 (BTC 0.972251 vs 0.972375, SPY 0.908482 vs 0.908420)
+  - 데이터 무결성: 중복 인덱스·NaN·비양수 가격·OHLC 모순 없음
+  - 위 검증은 `tests/test_real_data.py` (`@pytest.mark.network`)로 재현 가능
+
+### 버그 수정
+- **주식 장중 연율화 계수 오류** (`engine.infer_periods_per_year`)
+  - 기존: 252 × 6.5시간 / 바 간격 → 1h = 1638
+  - 실제 yfinance 1h 바는 09:30~15:30 시작 7개/일이라 연 1764개. 연율 변동성·Sharpe가 약 3.8%(√(1764/1638)≈1.038) 과소 추정됨
+  - 수정: 인덱스의 거래일당 실제 바 수 중앙값 × 252 (2거래일 미만이면 기존 방식으로 대체)
+  - 회귀 테스트: `tests/test_annualization.py::test_stock_hourly_counts_actual_bars_per_day`
+- **OHLCV 프레임 + DataFrame target 오처리** (`engine.run_backtest`)
+  - 기존: target이 DataFrame이면 open/high/low/close/volume 5개 열을 모두 '종목'으로 취급 (거래·비용·수익 왜곡)
+  - 수정: OHLCV 프레임이면 target 형태와 무관하게 close만 사용, 다열 target은 명시적 오류
+  - 회귀 테스트: `tests/test_buyhold.py::test_ohlcv_frame_with_dataframe_target_uses_close_only`
+- **RSI 무변동 구간 값 오류** (`indicators.rsi`)
+  - 기존: 평균 상승·하락폭이 모두 0이면(가격 완전 정체) RSI=100 → 과매수로 오인해 숏 신호 가능
+  - 수정: 둘 다 0이면 50(중립), 하락폭만 0이면 100
+  - 회귀 테스트: `tests/test_indicators.py`
+- 룩어헤드 테스트 검출력 부족 (0.1.0 개발 중 발견·수정): 단일 랜덤 교란/단일 절단점은 미래를 엿보는 전략도
+  약 50% 확률로 통과 → 점프 방향 랜덤화 + 다중 시점 + 절단 검사로 강화, 누수 전략 검출 자체 테스트 추가
+
+### 구조 변경 (병렬 작업 충돌 방지)
+- `quant/strategies.py` → `quant/strategies/` 패키지
+  - `base.py`: `Strategy` 베이스, `@register`, `REGISTRY`, `get_strategy`, `list_strategies`
+  - 전략당 파일 하나: `sma_cross.py`, `donchian.py`, `rsi_reversion.py`, `bollinger.py`, `ts_momentum.py`, `xsec_momentum.py`
+  - `__init__.py`가 pkgutil로 폴더 내 모듈 자동 import → 새 전략 추가 시 다른 파일 수정 불필요
+  - 공유 헬퍼(`hold_state`, `rsi`)는 `quant/indicators.py`로 이동
+- Strategy 인터페이스 고정: `default_grid` → `param_grid`, `default_constraint` → `param_constraint` 로 이름 변경,
+  `warmup_bars` 프로퍼티 추가, 이름 중복 등록 시 오류
+- `engine.py` / `metrics.py`: `__all__` 정의, 공개 함수 docstring에 "변경 시 리뷰 필수" 명시, 지표 정의 문서화
+
+### 테스트 / 도구
+- `tests/test_strategies_contract.py`: 레지스트리 전체 자동 계약 테스트 (인덱스·NaN·범위·워밍업·랜덤 미래 교란·절단·엔진 실행)
+  + 누수 전략(`shift(-1)`, 전체 표본 z-score)을 검사가 실제로 잡아내는지 자체 검증
+- `tests/test_annualization.py`: 코인 1h/4h/1d/15m, 주식 1d/1h, 주봉
+- `tests/test_public_api.py`: 공개 함수 시그니처·데이터클래스 필드·지표 키·거래 목록 컬럼 고정
+- `tests/test_real_data.py`: 실제 데이터 검증 (`network` 마커)
+- `pyproject.toml` (pytest 마커, ruff 설정), `requirements-dev.txt`, `.github/workflows/ci.yml` (3.11/3.12, ruff, pytest -m "not network")
+- `CONTRIBUTING.md`: 에이전트용 작업 규칙
+
+## 0.1.0 — 초기 버전 (2026-11-28)
+- 데이터 로더, 백테스트 엔진, 지표, 전략 6종, 그리드 서치/워크포워드, HTML 리포트, CLI, 테스트
