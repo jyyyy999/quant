@@ -7,6 +7,7 @@
   python run.py walkforward --source binance --symbol SOLUSDT --strategy ts_momentum --train 730 --test 180
   python run.py portfolio --source yfinance --symbols SPY,QQQ,GLD --strategies sma_cross,ts_momentum
       --allocation risk_parity --rebalance monthly
+  python run.py ml --source binance --symbol BTCUSDT --strategy ml_lgbm --param label=triple_barrier
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ from quant.research import (
     walk_forward,
 )
 from quant.strategies import REGISTRY, get_strategy, list_strategies
-from quant.tracking import SORT_KEYS, RunRecord, history, record_run
+from quant.tracking import DEFAULT_HISTORY_COMMANDS, SORT_KEYS, RunRecord, history, record_run
 
 DEFAULT_XSEC_UNIVERSE = ["XLK", "XLF", "XLE", "XLV", "XLI", "XLY", "XLP", "XLU", "XLB"]
 DEFAULT_CRYPTO_UNIVERSE = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT"]
@@ -414,6 +415,42 @@ def cmd_history(args: argparse.Namespace) -> None:
               "기대 성과로 보고하지 말고 walkforward(OOS) 결과와 함께 보세요.")
 
 
+def cmd_ml(args: argparse.Namespace) -> Path:
+    from quant.ml.evaluate import evaluate_ml_strategy
+    from quant.strategies.ml_lgbm import MLStrategy
+
+    strategy = get_strategy(args.strategy, **parse_params(args.param, args.strategy))
+    if not isinstance(strategy, MLStrategy):
+        raise SystemExit(f"ml 커맨드는 ML 전략 전용입니다 (예: --strategy ml_lgbm), 받은 값: {args.strategy}")
+    data, label = load_data(args, False)
+    cfg = make_config(args, data)
+    ev = evaluate_ml_strategy(data, strategy, cfg)
+    wf = ev.wf
+    print(f"\n[{label}] {strategy}")
+    print(f"워크포워드 재학습 {len(ev.windows)}회 (학습 {strategy.p('train_bars')}바 / 재학습 주기 "
+          f"{strategy.p('retrain_every')}바 / embargo {strategy.p('embargo')}바)")
+    cols = ["train_end", "n_train", "is_auc", "oos_auc", "is_sharpe", "oos_sharpe"]
+    show = ev.windows[cols].copy()
+    show["train_end"] = pd.to_datetime(show["train_end"]).dt.strftime("%Y-%m-%d")
+    print(show.to_string(index=False, float_format=lambda v: f"{v:.3f}"))
+    print("\n피처 중요도 (gain 비중 상위 10):")
+    print(ev.importance.head(10).to_string(float_format=lambda v: f"{v:.3f}"))
+    print(f"\n이어붙인 OOS 결과 ({wf.oos.returns.index[0]:%Y-%m-%d} ~ {wf.oos.returns.index[-1]:%Y-%m-%d}):")
+    print_metrics(wf.oos, wf.benchmark, f"{args.strategy} (OOS)")
+    note = ("OOS 구간 성과만 표시합니다. 각 구간의 모델은 그 시점 이전 데이터로만 재학습되었습니다 (purge + embargo). "
+            "그래도 피처/모델 설계 자체를 이 데이터를 보고 골랐다면 선택 편향이 남습니다.")
+    path = build_report(f"ML walk-forward · {label} · {args.strategy}", wf.oos, wf.benchmark,
+                        settings_dict(args, cfg, label, {"파라미터": strategy.params}),
+                        args.out or default_out(args, label), f"{args.strategy} (OOS)", fee_df=ev.fee_df,
+                        notes=[note], feature_importance=ev.importance, ml_windows=ev.windows)
+    # ML 지표는 이어붙인 OOS 기준 (각 구간 모델은 그 시점 이전 데이터로만 재학습). 파라미터 선택이 없으므로 고정값 저장.
+    oos_period = (wf.oos.returns.index[0], wf.oos.returns.index[-1])
+    track_run(args, "ml", data, label, cfg, result_metrics(wf.oos), path,
+              strategy.params, period=oos_period)
+    print(f"\n리포트: {path}")
+    return path
+
+
 # ---------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
@@ -461,6 +498,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="sleeve 자본 배분: equal(균등) / inv_vol(역변동성) / risk_parity(위험기여 동일)")
     pg.add_argument("--rebalance", choices=list(REBALANCES), default="monthly", help="배분 갱신 주기")
     pg.add_argument("--vol-window", type=int, default=60, help="inv_vol/risk_parity 변동성 추정 창 (바)")
+    sub.add_parser("ml", parents=[common, single], help="ML 전략 워크포워드 재학습 + 피처 중요도/IS·OOS 리포트")
     for sp in (opt, wfp):
         sp.add_argument("--grid", action="append", help="key=v1,v2,... (반복 가능). 생략 시 전략 기본 그리드")
         sp.add_argument("--constraint", help="파라미터 제약식, 예: 'fast < slow' (생략 시 전략 기본값)")
@@ -472,8 +510,8 @@ def build_parser() -> argparse.ArgumentParser:
     hp.add_argument("--top", type=int, default=20, help="상위 N건")
     hp.add_argument("--sort", default="sharpe", choices=SORT_KEYS, help="정렬 키 (내림차순)")
     # dest를 따로 둔다: 기본 dest "command"는 서브커맨드 이름(args.command)과 충돌한다
-    hp.add_argument("--command", dest="run_commands", default="backtest,walkforward",
-                    help="포함할 실행 종류, 콤마 구분 (backtest, optimize, walkforward). "
+    hp.add_argument("--command", dest="run_commands", default=",".join(DEFAULT_HISTORY_COMMANDS),
+                    help="포함할 실행 종류, 콤마 구분 (backtest, optimize, walkforward, ml). "
                          "기본은 인샘플 optimize 제외")
     return p
 
@@ -491,7 +529,7 @@ def main(argv: list[str] | None = None) -> Path | None:
         if p.get("allow_short"):
             print("[경고] 현물(spot)은 공매도가 불가능합니다. 숏 포지션은 비현실적 가정입니다.")
     handler = {"backtest": cmd_backtest, "optimize": cmd_optimize, "walkforward": cmd_walkforward,
-               "portfolio": cmd_portfolio}
+               "portfolio": cmd_portfolio, "ml": cmd_ml}
     return handler[args.command](args)
 
 

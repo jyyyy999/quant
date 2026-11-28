@@ -1,6 +1,6 @@
 """실행 이력 저장/조회 (SQLite, 기본 파일: 저장소 루트의 results.db).
 
-backtest / optimize / walkforward 한 번 실행할 때마다 한 행을 남긴다:
+backtest / optimize / walkforward / ml 한 번 실행할 때마다 한 행을 남긴다:
 전략·파라미터·데이터 소스·종목·구간·비용 가정·주요 지표·리포트 경로.
 
 - 경로 우선순위: 함수 인자 db_path > 환경변수 QUANT_RESULTS_DB > 기본 results.db
@@ -30,21 +30,22 @@ METRIC_COLUMNS = ("total_return", "cagr", "annual_vol", "sharpe", "sortino", "ma
                   "calmar", "exposure", "n_trades")
 SORT_KEYS = METRIC_COLUMNS + ("created_at",)
 
-RUN_COMMANDS = ("backtest", "optimize", "walkforward")
+RUN_COMMANDS = ("backtest", "optimize", "walkforward", "ml")
 # 행의 지표가 어떤 구간/가정인지 (optimize의 IS 지표를 OOS와 혼동하지 않도록 표시)
 BASIS = {
     "backtest": "고정(전체기간)",
     "optimize": "IS(인샘플 최적화)",
     "walkforward": "OOS",
+    "ml": "OOS(ML 워크포워드 재학습)",
 }
 # 기본 조회에서는 선택 편향이 있는 optimize(인샘플) 행을 제외한다
-DEFAULT_HISTORY_COMMANDS = ("backtest", "walkforward")
+DEFAULT_HISTORY_COMMANDS = ("backtest", "walkforward", "ml")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     id                   INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at           TEXT NOT NULL,          -- UTC ISO-8601
-    command              TEXT NOT NULL,          -- backtest | optimize | walkforward
+    command              TEXT NOT NULL,          -- backtest | optimize | walkforward | ml
     strategy             TEXT NOT NULL,
     params_json          TEXT NOT NULL,          -- 실제 사용한 (선택된) 파라미터
     grid_json            TEXT,                   -- optimize/walkforward 그리드 (해당 시)

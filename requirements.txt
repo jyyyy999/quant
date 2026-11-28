@@ -4,3 +4,4 @@ pyarrow>=14.0
 matplotlib>=3.7
 yfinance>=0.2.40
 pytest>=7.0
+lightgbm>=4.0

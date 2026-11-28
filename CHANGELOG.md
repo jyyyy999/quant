@@ -32,6 +32,26 @@
   - `basis` 컬럼으로 고정(전체기간)/IS/OOS를 구분합니다.
 - 테스트: `tests/test_tracking.py` (임시 DB 사용).
 
+### ML 전략 (LightGBM)
+- `quant/ml/` 패키지
+  - `features.py`: 수익률(1/5/20/60), 변동성(20/60, 비율), RSI(14), 이동평균 괴리, 고저 범위, 거래량 z-score 등 13개 인과적 피처
+    (trailing window만 사용, 전체 표본 정규화 없음)
+  - `labels.py`: N봉 뒤 방향 라벨, 트리플 배리어 라벨 (각 라벨의 확정 위치 `end_pos` 포함)
+  - `cv.py`: purge + embargo 워크포워드 분할 (학습 라벨 확정 위치 < 검증 시작 − embargo, 데이터 시작에 고정된 격자)
+  - `model.py`: LightGBM 네이티브 학습/예측 (단일 스레드·deterministic), fold 루프. 전체 기간 모델 저장 API 없음
+    - 과최적화 억제 기본값: num_leaves 15, min_child_samples 50, learning_rate 0.05, feature_fraction 0.8,
+      bagging_fraction 0.8 (bagging_freq 1), n_estimators 500(상한)
+    - 각 학습 창 안의 시간순 마지막 20%를 검증셋으로 떼어 early stopping (30 라운드). 검증셋은 학습 창 밖으로
+      나가지 않고, fit 셋은 검증셋 시작 기준으로 다시 purge + embargo (`cv.chronological_holdout`)
+  - `evaluate.py`: fold별 IS(fit 샘플)/검증/OOS (AUC·정확도·비용 반영 Sharpe/수익률), 트리 수, 피처 중요도(gain 비중), OOS 비용 민감도
+- `quant/strategies/ml_lgbm.py`: `MLStrategy` (`ml_lgbm`). `generate()` 안에서 `retrain_every` 바마다 직전 `train_bars`
+  바(purge+embargo)로 재학습 → 예측 확률을 임계값으로 포지션 변환
+- `report.build_report`: 선택 인자 `feature_importance`, `ml_windows` → 피처 중요도 / ML IS·OOS 비교 섹션 (기존 호출 영향 없음)
+- `run.py ml` 서브커맨드: ML 전략 워크포워드 리포트. 실행 이력(`results.db`)에 `command=ml`, 이어붙인 **OOS** 지표·OOS 구간으로 기록
+  (`tracking.RUN_COMMANDS`/`BASIS`에 `ml` 추가, `history` 기본 조회에 포함)
+- 의존성: `lightgbm>=4.0` (scikit-learn 불필요)
+- 테스트: 피처 룩어헤드(랜덤 미래 교란/절단 + 누수 피처 검출력), 라벨, CV purge/embargo, 모델, 전략 재학습 인과성, 리포트
+
 ## 0.2.0 — 0단계: 엔진 검증 & 인터페이스 고정 (2026-11-28)
 
 ### 엔진 검증 결과 (실제 데이터)
