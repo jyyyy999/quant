@@ -13,3 +13,6 @@ results.db
 
 # 로컬 설정
 .claude/settings.local.json
+
+# 리서치 매트릭스 실행 결과 (로컬 결과, 커밋하지 않음)
+research/results/

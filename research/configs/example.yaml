@@ -1,0 +1,37 @@
+# 리서치 매트릭스 예시 — 합성 데이터라 네트워크 없이 실행된다.
+#   python run.py research --config research/configs/example.yaml
+# 상대 경로(universe, results_dir)는 저장소 루트 기준.
+name: example
+
+universe: research/universes/example.txt   # .txt(한 줄에 하나) 또는 .yaml(리스트 / symbols: 리스트)
+
+data:
+  source: synthetic   # synthetic | binance | yfinance
+  market: crypto      # synthetic: crypto|stock · binance: futures|spot · yfinance: stock
+  bars: 2000          # synthetic 전용 (간격별 바 개수)
+  seed: 42            # synthetic 전용 (심볼별 결정적 오프셋이 더해짐)
+  # start: "2020-01-01"
+  # end: "2024-01-01"
+
+intervals: [1d, 4h]
+
+walkforward:          # 롤링 창 길이 (일). 파라미터는 학습 창에서 sharpe 최고값으로 선택
+  train_days: 180
+  test_days: 60
+
+costs:                # 반드시 명시 (편도 bps / 연율 보유비용)
+  fee_bps: 4.0
+  slippage_bps: 1.0
+  holding_cost_annual: 0.10
+  holding_cost_side: both   # both | long | short
+
+strategies:           # param_grid 생략 시 전략 기본 그리드, constraint 생략 시 전략 기본 제약
+  - name: sma_cross
+    param_grid: {fast: [10, 20], slow: [50, 100]}
+  - name: donchian
+    param_grid: {entry: [20, 55], exit: [10, 20]}
+  - name: rsi_reversion
+    param_grid: {period: [7, 14], lower: [25, 30]}
+
+workers: 4            # 프로세스 수 (CLI --workers로 덮어쓰기)
+# results_dir: research/results

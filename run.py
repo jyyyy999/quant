@@ -8,6 +8,7 @@
   python run.py portfolio --source yfinance --symbols SPY,QQQ,GLD --strategies sma_cross,ts_momentum
       --allocation risk_parity --rebalance monthly
   python run.py ml --source binance --symbol BTCUSDT --strategy ml_lgbm --param label=triple_barrier
+  python run.py research --config research/configs/example.yaml
 """
 
 from __future__ import annotations
@@ -452,6 +453,22 @@ def cmd_ml(args: argparse.Namespace) -> Path:
 
 
 # ---------------------------------------------------------------------------
+def cmd_research(args: argparse.Namespace) -> Path:
+    """전략 × 종목 × 봉간격 매트릭스 워크포워드 (설정: YAML)."""
+    from quant.research.matrix import load_config, run_matrix
+
+    try:
+        cfg = load_config(args.config)
+    except ValueError as e:
+        raise SystemExit(f"설정 오류: {e}") from e
+    run = run_matrix(cfg, workers=args.workers)
+    if not run.matrix.empty:
+        show = run.matrix.drop(columns=["run_id", "oos_returns_path"]).sort_values("oos_sharpe", ascending=False)
+        print(show.to_string(index=False, float_format=lambda v: f"{v:.3f}"))
+    print(f"\nmatrix: {run.matrix_path}")
+    return run.matrix_path
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     g = common.add_argument_group("데이터")
@@ -506,6 +523,9 @@ def build_parser() -> argparse.ArgumentParser:
     opt.add_argument("--top", type=int, default=10)
     wfp.add_argument("--train", type=float, default=730, help="학습 창 (일)")
     wfp.add_argument("--test", type=float, default=180, help="검증 창 (일)")
+    rp = sub.add_parser("research", help="전략 × 종목 × 봉간격 매트릭스 워크포워드 (YAML 설정, 병렬)")
+    rp.add_argument("--config", required=True, help="YAML 설정 경로, 예: research/configs/example.yaml")
+    rp.add_argument("--workers", type=int, help="프로세스 수 (기본: 설정의 workers → CPU 수, 1이면 순차)")
     hp = sub.add_parser("history", help="저장된 실행 이력 조회 (results.db)")
     hp.add_argument("--top", type=int, default=20, help="상위 N건")
     hp.add_argument("--sort", default="sharpe", choices=SORT_KEYS, help="정렬 키 (내림차순)")
@@ -524,6 +544,8 @@ def main(argv: list[str] | None = None) -> Path | None:
     args = build_parser().parse_args(argv)
     if args.command == "history":
         return cmd_history(args)
+    if args.command == "research":
+        return cmd_research(args)
     if args.command != "portfolio" and args.source == "binance" and args.binance_market == "spot":
         p = parse_params(args.param, args.strategy)
         if p.get("allow_short"):
