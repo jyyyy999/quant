@@ -16,9 +16,11 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -34,6 +36,13 @@ from scripts.universes import (
     discover_universe_files,
     load_universe_file,
 )
+
+# 로더는 네트워크 실패 시 기존 캐시를 반환하면서 이 형식의 경고를 stdout에 남긴다.
+_STALE_CACHE_RE = re.compile(r"^\[data\].*실패.*캐시 사용.*$", re.MULTILINE)
+
+
+class StaleCacheError(RuntimeError):
+    """로더가 네트워크/API 실패 후 오래된 캐시를 반환한 경우."""
 
 
 @dataclass(frozen=True)
@@ -72,13 +81,35 @@ def _data_dir_override(data_dir: str | Path | None):
         qd.DATA_DIR = old
 
 
+def _stale_cache_warning(output: str) -> str | None:
+    """로더 출력에서 '오래된 캐시 사용' 폴백 경고를 찾는다."""
+    match = _STALE_CACHE_RE.search(output)
+    return match.group(0).strip() if match else None
+
+
 def _load_job(job: Job, refresh: bool):
-    """기존 로더로 한 작업을 받아 캐시에 쓴다."""
-    if job.dataset == DATASET_FUNDING:
-        return qd.load_binance_funding(job.symbol, refresh=refresh)
-    if job.market == "stock":
-        return qd.load_yfinance(job.symbol, job.interval, refresh=refresh)
-    return qd.load_binance(job.symbol, job.interval, job.market, refresh=refresh)
+    """기존 로더로 한 작업을 받아 캐시에 쓴다.
+
+    로더는 네트워크 실패 시 예외 대신 기존 캐시를 반환하며 stdout에
+    `[data] ... 캐시 사용: ...` 경고를 출력한다. 이를 성공으로 세지 않도록
+    출력을 캡처해 경고가 있으면 `StaleCacheError`로 알린다.
+    """
+    buffer = StringIO()
+    with redirect_stdout(buffer):
+        if job.dataset == DATASET_FUNDING:
+            df = qd.load_binance_funding(job.symbol, refresh=refresh)
+        elif job.market == "stock":
+            df = qd.load_yfinance(job.symbol, job.interval, refresh=refresh)
+        else:
+            df = qd.load_binance(job.symbol, job.interval, job.market, refresh=refresh)
+
+    captured = buffer.getvalue()
+    warning = _stale_cache_warning(captured)
+    if warning is not None:
+        raise StaleCacheError(warning)
+    if captured:  # 폴백 경고가 아닌 로더 출력은 그대로 보여준다
+        sys.stdout.write(captured)
+    return df
 
 
 def _describe(job: Job, df) -> str:
@@ -132,7 +163,8 @@ def fetch_universes(
                 error = _short_error(e)
                 failures.append(FetchFailure(job, error))
                 if progress:
-                    print(_progress_line(index, len(jobs), job, "FAIL", error), flush=True)
+                    status = "STALE" if isinstance(e, StaleCacheError) else "FAIL"
+                    print(_progress_line(index, len(jobs), job, status, error), flush=True)
             else:
                 successes += 1
                 if progress:

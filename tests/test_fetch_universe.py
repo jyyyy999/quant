@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 
 import quant.data as qd
-from scripts.fetch_universe import fetch_universes, main
+from scripts.fetch_universe import _stale_cache_warning, fetch_universes, main
 from scripts.universes import Universe
 
 
@@ -139,6 +139,117 @@ def test_fetch_continues_after_failures_and_lists_them(monkeypatch, tmp_path, ca
     assert "완료: 4/6 성공, 2 실패" in out
     assert "실패 목록" in out
     assert "ETHUSDT 1d" in out
+
+
+def test_fetch_marks_stale_binance_cache_fallback_as_failure(monkeypatch, tmp_path, capsys):
+    def fake_binance(symbol, interval="1d", market="futures", start=None, end=None,
+                     use_cache=True, refresh=False):
+        print("[data] 증분 업데이트 실패, 캐시 사용: HTTP 429")
+        return _ohlcv(pd.date_range("2024-01-01", periods=5, freq="D", tz="UTC"))
+
+    monkeypatch.setattr(qd, "load_binance", fake_binance)
+
+    summary = fetch_universes(
+        [_crypto(symbols=("BTCUSDT",), intervals=("1d",), funding=False)],
+        data_dir=tmp_path,
+        progress=True,
+    )
+
+    assert not summary.ok
+    assert summary.total == 1
+    assert summary.successes == 0
+    assert len(summary.failures) == 1
+    assert "StaleCacheError" in summary.failures[0].error
+    assert "캐시 사용" in summary.failures[0].error
+
+    out = capsys.readouterr().out
+    assert "STALE" in out
+    assert "완료: 0/1 성공, 1 실패" in out
+    assert "실패 목록" in out
+    assert "BTCUSDT 1d" in out
+
+
+def test_fetch_marks_stale_yfinance_cache_fallback_as_failure(monkeypatch, tmp_path):
+    def fake_yfinance(symbol, interval="1d", start=None, end=None, use_cache=True,
+                      refresh=False, max_age_hours=12.0):
+        print("[data] yfinance 다운로드 실패, 오래된 캐시 사용: HTTP 403")
+        return _ohlcv(pd.date_range("2024-01-02", periods=5, freq="B", tz="UTC"))
+
+    monkeypatch.setattr(qd, "load_yfinance", fake_yfinance)
+    universe = Universe(
+        name="stock_stale",
+        path=Path("stock_stale.yaml"),
+        market="stock",
+        intervals=("1d",),
+        funding=False,
+        symbols=("SPY",),
+    )
+
+    summary = fetch_universes([universe], data_dir=tmp_path, progress=False)
+
+    assert not summary.ok
+    assert summary.successes == 0
+    assert len(summary.failures) == 1
+    assert "오래된 캐시 사용" in summary.failures[0].error
+
+
+def test_fetch_marks_stale_funding_cache_fallback_as_failure(monkeypatch, tmp_path):
+    def fake_binance(symbol, interval="1d", market="futures", start=None, end=None,
+                     use_cache=True, refresh=False):
+        return _ohlcv(pd.date_range("2024-01-01", periods=5, freq="D", tz="UTC"))
+
+    def fake_funding(symbol, start=None, end=None, use_cache=True, refresh=False):
+        print("[data] 펀딩비 증분 업데이트 실패, 캐시 사용: timeout")
+        return _funding(pd.date_range("2024-01-01", periods=4, freq="8h", tz="UTC"))
+
+    monkeypatch.setattr(qd, "load_binance", fake_binance)
+    monkeypatch.setattr(qd, "load_binance_funding", fake_funding)
+
+    summary = fetch_universes(
+        [_crypto(symbols=("BTCUSDT",), intervals=("1d",), funding=True)],
+        data_dir=tmp_path,
+        progress=False,
+    )
+
+    assert summary.total == 2
+    assert summary.successes == 1
+    assert len(summary.failures) == 1
+    assert summary.failures[0].job.dataset == "funding"
+    assert "펀딩비 증분 업데이트 실패" in summary.failures[0].error
+
+
+def test_fetch_keeps_non_fallback_loader_output(monkeypatch, tmp_path, capsys):
+    def fake_binance(symbol, interval="1d", market="futures", start=None, end=None,
+                     use_cache=True, refresh=False):
+        print("[data] 새 캐시 파일 생성")
+        return _ohlcv(pd.date_range("2024-01-01", periods=5, freq="D", tz="UTC"))
+
+    monkeypatch.setattr(qd, "load_binance", fake_binance)
+
+    summary = fetch_universes(
+        [_crypto(symbols=("BTCUSDT",), intervals=("1d",), funding=False)],
+        data_dir=tmp_path,
+        progress=False,
+    )
+
+    assert summary.ok
+    assert "[data] 새 캐시 파일 생성" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "[data] 증분 업데이트 실패, 캐시 사용: HTTP 429",
+        "[data] 펀딩비 증분 업데이트 실패, 캐시 사용: timeout",
+        "[data] yfinance 다운로드 실패, 오래된 캐시 사용: HTTP 403",
+    ],
+)
+def test_stale_cache_warning_matches_loader_messages(message):
+    assert _stale_cache_warning(f"noise\n{message}\n") == message
+
+
+def test_stale_cache_warning_ignores_normal_output():
+    assert _stale_cache_warning("[data] 새 캐시 파일 생성") is None
 
 
 def test_fetch_dedupes_jobs_across_universes(calls, tmp_path):
