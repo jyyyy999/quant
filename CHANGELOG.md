@@ -20,6 +20,40 @@
   - 비용(fee/slippage/holding)은 설정에 명시해야 하며, 0비용은 `allow_zero_cost: true` 없이는 거부한다.
 - 의존성 `pyyaml>=6.0` 추가, `research/results/`는 `.gitignore` 대상.
 
+### 리서치 기준선: 채택 기준 사전 등록 · 매트릭스 펀딩비 · 유니버스별 설정
+- **`research/criteria.yaml`** (결과 확인 전 단독 커밋): DSR > 0.95, 전략별 PBO < 0.3, 비용 2배 OOS Sharpe > 0.5,
+  OOS 거래 수 ≥ 30, 유니버스 종목 30% 이상에서 OOS Sharpe > 0, OOS MDD < 40%.
+  **이후 기준을 바꾸려면 이 CHANGELOG에 변경 내용과 사유를 기록해야 한다.**
+- **리서치 매트릭스 `funding: auto`** (`quant/research/matrix.py`, 기본 `off`): Binance 선물 설정에서 종목별 실제 펀딩비를
+  메인 프로세스에서 (종목, 간격)당 한 번 로드해 `walk_forward(..., funding=)`로 엔진에 넘긴다 (학습 구간 그리드 서치와 OOS 모두).
+  - Binance 선물이 아닌 소스에 `funding: auto`를 주면 설정 오류. 펀딩비 로드 실패/구간 내 펀딩비 없음은 해당 (종목, 간격) 조합 전체의
+    `data` 단계 실패로 `errors.json`에 기록. `results.db`의 source에 `+funding` 표시. `matrix.parquet` 스키마는 변경 없음.
+  - 고정 연율 보유비용(`costs.holding_cost_annual`)은 별도로 함께 부과되므로 펀딩비를 쓰는 설정은 0으로 둔다.
+- **`research/configs/`**: `crypto_1d`, `crypto_4h`, `us_etf_1d`, `us_largecap_1d`, `ml_core_crypto`, `ml_core_etf` 및 각 `_2x`(수수료·슬리피지 2배).
+  ml_lgbm은 계산비용 때문에 `ml_core_*`(BTC, ETH / SPY, QQQ, 1d)에만. 매트릭스 설정 하나는 데이터 소스·비용이 하나라 크립토/ETF로 나눴다.
+  다종목 전략(dual_momentum, xsec_momentum)은 종목별 매트릭스가 지원하지 않아 제외.
+- **`scripts/summarize_matrix.py`**: `research/results/<run_id>/` → `research/summary/<run_id>.csv` (커밋용 요약, 실패 조합 포함).
+  실행 로그는 `research/logs/`에 커밋한다.
+- 테스트: `tests/test_research_matrix_funding.py`, `tests/test_research_configs.py`, `tests/test_summarize_matrix.py`.
+
+### 리서치 매트릭스: --jobs · 이어하기 · 데이터 1회 로드 · 진행 로그
+- **`--jobs N`** (`python run.py research ... --jobs 4` 또는 `python -m quant.research.matrix --config ... --jobs 4`):
+  병렬 프로세스 수. **기본값이 CPU 코어 수 → CPU 코어 수 - 2(최소 1)로 바뀌었다** (`default_jobs()`). 우선순위: `--jobs` → 설정의 `workers` → 기본값.
+  기존 `--workers`는 같은 옵션의 별칭으로 계속 동작. `run_matrix(..., jobs=)` 키워드 추가 (`workers=`도 유지).
+- **이어하기 (CLI 기본 동작)**: 조합이 끝날 때마다 `combos/<idx>_….json`(원자적 쓰기)과 `status.json`을 남긴다. 같은 설정으로 다시 실행하면
+  같은 이름·같은 `config.yaml`(workers 제외)의 미완료 run을 찾아 완료 조합은 건너뛰고 나머지만 실행한 뒤 `matrix.parquet`/`errors.json`을 다시 만든다.
+  `--resume RUN_ID`로 지정, `--fresh`로 새 run 강제. 설정이 다른 run은 이어하지 않는다 (지정 시 설정 오류).
+  walkforward 단계 실패는 완료로 기록(재실행해도 같음), data/worker 단계 실패는 남아 있으면 `status=incomplete`로 두고 다음 실행 때 재시도.
+  조합 실행 중 `MemoryError`·`OSError`(메모리/디스크 부족, 파일 잠금 등)는 `stage=resource`로 기록해 walkforward 실패로 영구 기록하지 않고 같은 방식으로 재시도한다.
+  `run_matrix()`의 기본값은 `resume=None`(항상 새 run)으로 기존 API 동작 유지.
+  - `results.db` 기록이 실행 끝 일괄 → **조합 완료 시점**으로 바뀌었다 (이어하기 때 중복 기록 없음).
+- **데이터 1회 로드**: (종목, 간격) 데이터와 펀딩비를 메인 프로세스에서 한 번만 로드하고(이어하기 땐 남은 조합의 것만),
+  워커에는 프로세스 풀 initializer로 **워커당 한 번만** 전달한다. 이전에는 조합(task)마다 DataFrame을 직렬화해 보냈다.
+- **진행 로그**: 조합마다 `[진행] 완료/전체 (%) · ok|실패 전략 · 종목 · 간격 · 경과 · 남은 시간 약 …`을 출력하고(즉시 flush),
+  run 디렉터리의 `run.log`에 시각과 함께 덧붙인다.
+- 결과(`matrix.parquet` 스키마·값)는 변경 없음. 테스트: `tests/test_research_matrix_resume.py`
+  (중단 후 이어하기 = 중단 없는 실행과 동일, 순차/병렬, 설정 불일치 거부, 재시도 규칙, 데이터 1회 로드, 진행 로그, CLI).
+
 ### 엔진: 펀딩비 시계열 반영 (공개 API 변경 — 리뷰 필수)
 - **`run_backtest(prices, target, config=None, funding=None)`**: `funding: pd.Series | None` 인자 추가.
   `data.load_binance_funding(...)["funding_rate"]` 형식(정산 시각 인덱스, 값 = 정산당 펀딩비)을 받는다.

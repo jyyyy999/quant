@@ -1,0 +1,48 @@
+# 전략 채택 기준 (사전 등록)
+#
+# ⚠️ 이 파일은 리서치 매트릭스 결과를 보기 *전에* 고정한 기준이다.
+#    이후 기준(임계값·지표 정의·적용 범위)을 바꾸려면 반드시 CHANGELOG.md에
+#    변경 내용과 사유(왜 바꾸는지, 결과를 본 뒤의 변경인지 여부)를 기록해야 한다.
+#    CHANGELOG 기록 없는 기준 변경은 리뷰에서 반려한다.
+#
+# 모든 지표는 비용(수수료·슬리피지, 크립토 선물은 실제 펀딩비) 반영 후의
+# 워크포워드 OOS 결과로 계산한다. 인샘플 지표는 판정에 쓰지 않는다.
+# 전략은 아래 기준을 *모두* 만족해야 채택 후보가 된다.
+version: 1
+fixed_at: "2026-11-28"   # 결과 확인 전 고정 (Asia/Seoul)
+
+criteria:
+  dsr:
+    description: Deflated Sharpe Ratio (시도한 조합 수로 다중검정 보정한 OOS Sharpe가 0보다 클 확률)
+    op: ">"
+    value: 0.95
+
+  pbo:
+    description: 전략별 PBO (CSCV 기반 과최적화 확률). 전략 단위로 계산한다
+    scope: per_strategy
+    op: "<"
+    value: 0.3
+
+  oos_sharpe_cost_2x:
+    description: 비용 2배(수수료·슬리피지 2배) 설정에서의 OOS Sharpe
+    cost_multiplier: 2.0
+    op: ">"
+    value: 0.5
+
+  oos_trades:
+    description: OOS 구간 거래 수
+    op: ">="
+    value: 30
+
+  universe_breadth:
+    description: 유니버스 종목 중 OOS Sharpe > 0 인 종목 비율
+    metric: oos_sharpe
+    metric_op: ">"
+    metric_value: 0.0
+    op: ">="
+    value: 0.30
+
+  oos_mdd:
+    description: OOS 최대낙폭 (절댓값, 0.40 = 40%)
+    op: "<"
+    value: 0.40

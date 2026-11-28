@@ -1,0 +1,39 @@
+# crypto_major · 4h · 비용 2배
+#   python run.py research --config research/configs/crypto_4h_2x.yaml
+# 1배/2배 파일은 비용 블록(fee/slippage)만 다르다. 한쪽을 고치면 다른 쪽도 같이 고칠 것.
+# 판정 기준: research/criteria.yaml (비용 2배 기준은 *_2x 설정의 OOS Sharpe로 판정).
+# 대상 전략: ml_lgbm 제외 단일종목 전략 전체. ml_lgbm은 계산비용 때문에 ml_core_*.yaml에서 일부 종목만.
+# dual_momentum/xsec_momentum은 다종목 전략이라 종목별 매트릭스가 지원하지 않아 제외.
+name: crypto_4h_2x
+
+universe: research/universes/crypto_major.yaml
+
+data:
+  source: binance
+  market: futures     # USDT-M 무기한 선물
+  end: "2026-11-27"   # 고정 (미포함). 1배/2배가 같은 데이터를 쓰도록
+
+intervals: [4h]
+
+walkforward:          # 4h: 1d 설정(train 1095바 / test 182.5바)을 바 수 기준으로 비례 환산 (1일 = 4h 6바)
+  train_days: 182.5   #   1095바 × 4h = 182.5일
+  test_days: 30.4167  #   182.5바 × 4h ≈ 30.42일
+
+costs:                # 편도 bps. 비용 2배 (수수료·슬리피지만 2배, 보유비용/펀딩비는 1배 그대로)
+  fee_bps: 10         # 1배: 5
+  slippage_bps: 6    # 1배: 3
+  holding_cost_annual: 0   # 실제 펀딩비(funding: auto)를 쓰므로 고정 보유비용은 0 (이중 계상 방지)
+  holding_cost_side: both
+
+funding: auto         # Binance USDT-M 실제 펀딩비 (롱 지불 / 숏 수취, 8시간 정산)
+
+strategies:           # param_grid/constraint 생략 → 각 전략 클래스 기본값
+  - name: adx_sma
+  - name: bollinger
+  - name: donchian
+  - name: keltner
+  - name: macd
+  - name: rsi_reversion
+  - name: sma_cross
+  - name: stochastic
+  - name: ts_momentum

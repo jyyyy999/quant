@@ -1,0 +1,3 @@
+# ml_core (ETF): ml_lgbm 전용 소규모 유니버스. yfinance 심볼
+SPY
+QQQ
