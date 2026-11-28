@@ -264,3 +264,24 @@ def criteria_spec(path: Path) -> dict[str, dict[str, object]]:
 def test_fixture_criteria_match_preregistered():
     """tests/fixtures/criteria.yaml이 사전 등록 기준(research/criteria.yaml)과 조용히 어긋나지 않게 한다."""
     assert criteria_spec(CRITERIA) == criteria_spec(PREREGISTERED)
+
+
+def test_cost2x_run_with_wrong_cost_ratio_is_not_judged(results: Path, tmp_path: Path):
+    """--cost2x-run-id에 비용이 2배가 아닌 run(여기선 1배)을 주면 비용 2배 기준을 통과시키지 않는다 (회귀)."""
+    from quant.research.report import cost_comparison
+
+    make_run(results, "same1x", cost_mult=1.0)
+    run = load_run("run1x", results)
+    board = leaderboard(run, n_bootstrap=50)
+    cost = cost_comparison(run, load_run("same1x", results))
+    v = evaluate_criteria(board, strategy_pbo(run), load_criteria(CRITERIA), cost)
+    assert not v["passed"].any()
+    assert all("oos_sharpe_cost_2x" in f for f in v["failed"])
+    assert all("oos_sharpe_cost_2x: 비용 비율 1배 ≠ 기준 2배" in r for r in v["reasons"])
+    good_aaa = v.set_index(["strategy", "symbol"]).loc[("good", "AAA")]
+    assert good_aaa["failed"] == ["oos_sharpe_cost_2x"]  # 1배 Sharpe로는 통과했을 조합
+
+    doc = build_research_report("run1x", "same1x", CRITERIA, results_dir=results, out_path=tmp_path / "w.html",
+                                n_bootstrap=50).read_text(encoding="utf-8")
+    assert "N/A (비용 비율 1배 ≠ 기준 2배)" in _cells(doc)
+    assert "통과 0 / 6" in doc

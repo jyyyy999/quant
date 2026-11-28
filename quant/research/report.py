@@ -216,8 +216,24 @@ def _criterion_values(name: str, c: dict[str, Any], board: pd.DataFrame, pbo: pd
     if name == "oos_sharpe_cost_2x":
         if cost is None:
             return pd.Series(np.nan, index=board.index), "비용 2배 run 없음"
-        m = board[KEY].merge(cost[KEY + ["oos_sharpe_2x"]], on=KEY, how="left")
-        return m["oos_sharpe_2x"].set_axis(board.index), "비용 2배 run에 해당 조합 없음"
+        # 실제로 비용을 cost_multiplier배로 올린 run인지 조합마다 확인한다. 아니면 판정 불가(NaN) → 탈락.
+        mult = float(c.get("cost_multiplier", 2.0))
+        m = board[KEY].merge(cost[KEY + ["oos_sharpe_2x", "cost_bps_1x", "cost_bps_2x"]], on=KEY, how="left")
+        values, why = [], []
+        for v, b1, b2 in zip(m["oos_sharpe_2x"], m["cost_bps_1x"], m["cost_bps_2x"]):
+            if not np.isfinite(b2):
+                values.append(math.nan)
+                why.append("비용 2배 run에 해당 조합 없음")
+            elif not np.isfinite(b1) or b1 <= 0:
+                values.append(math.nan)
+                why.append(f"1배 run 비용 {b1:g}bps — 비용 비율 확인 불가")
+            elif not math.isclose(b2 / b1, mult, rel_tol=1e-6):
+                values.append(math.nan)
+                why.append(f"비용 비율 {b2 / b1:g}배 ≠ 기준 {mult:g}배")
+            else:
+                values.append(v)
+                why.append("비용 2배 run의 OOS Sharpe 없음")
+        return pd.Series(values, index=board.index, dtype=float), pd.Series(why, index=board.index)
     if name == "oos_mdd":
         return board["oos_mdd"].abs(), "MDD 없음"
     if name == "universe_breadth":
