@@ -33,5 +33,7 @@ strategies:           # param_grid 생략 시 전략 기본 그리드, constrain
   - name: rsi_reversion
     param_grid: {period: [7, 14], lower: [25, 30]}
 
+# execution: close     # close(기본): 바 t 종가 체결 | next_open: 바 t+1 시가 체결
+
 workers: 4            # 프로세스 수 (CLI --workers로 덮어쓰기)
 # results_dir: research/results

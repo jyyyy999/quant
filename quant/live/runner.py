@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 from contextlib import closing
-from datetime import UTC, datetime, time
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from math import isfinite
 from pathlib import Path
@@ -18,6 +18,7 @@ from quant.strategies import Strategy
 
 from .broker import AlpacaPaperBroker, BrokerError
 from .journal import Journal
+from .reference import reference_open
 
 MARKET_TZ = "America/New_York"
 
@@ -57,7 +58,25 @@ def _sync_order(journal, broker, order, remote):
         journal.reconcile(order, remote, fills)
 
 
-def _sync_pending(journal, broker, account_id, day):
+def _fill_reference_opens(journal, account_id) -> int:
+    """Fill reference_open (and the gap / execution split) for fills that still lack it.
+
+    Returns how many fills are still missing it; those stay NULL and are retried on the next run.
+    """
+    opens = {}
+    missing = 0
+    for fill in journal.fills_missing_reference(account_id):
+        key = (fill["symbol"], fill["session"])
+        if key not in opens:
+            opens[key] = reference_open(fill["symbol"], date.fromisoformat(fill["session"]))
+        if opens[key] is None:
+            missing += 1
+        else:
+            journal.record_reference_open(fill["id"], opens[key])
+    return missing
+
+
+def _sync_pending(journal, broker, account_id, day) -> int:
     for order in journal.pending(account_id):
         remote = broker.get_order(order["client_order_id"])
         if remote is not None:
@@ -66,6 +85,7 @@ def _sync_pending(journal, broker, account_id, day):
             raise BrokerError(f"Previously acknowledged paper order is missing: {order['client_order_id']}")
         elif order["session"] < day:
             journal.expire_intent(order["client_order_id"])
+    return _fill_reference_opens(journal, account_id)
 
 
 def _trade(journal, broker, account, day, weights, prices, signal_ids):
@@ -146,7 +166,7 @@ def run_session(
         try:
             if not dry_run:
                 account = broker.get_account()
-                _sync_pending(journal, broker, account["id"], session_date)
+                summary["reference_open_missing"] = _sync_pending(journal, broker, account["id"], session_date)
             weights, prices = _signals(strategy, symbols, day)
             ids = journal.record_signals(timestamp.isoformat(), session_date, strategy.name, dry_run, weights, prices)
             summary["signals"] = {symbol: {"target_weight": weight, "expected_price": prices[symbol]}

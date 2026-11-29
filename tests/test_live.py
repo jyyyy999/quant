@@ -38,6 +38,7 @@ def paths(tmp_path, monkeypatch):
     dates = pd.to_datetime(["2024-11-27", "2024-11-29", "2024-12-02", "2024-12-03"], utc=True)
     frame = pd.DataFrame({"close": [90, 100, 102, 1]}, index=dates)
     monkeypatch.setattr(runner, "fetch_yfinance", lambda symbol: frame)
+    monkeypatch.setattr(runner, "reference_open", lambda symbol, day: None)  # no network in unit tests
     return {"db_path": tmp_path / "live.db", "log_dir": tmp_path / "logs" / "live"}
 
 

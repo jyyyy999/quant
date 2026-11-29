@@ -23,7 +23,7 @@ from typing import Any
 import pandas as pd
 
 from quant import data as qd
-from quant.engine import BacktestConfig, buy_and_hold, infer_periods_per_year
+from quant.engine import EXECUTIONS, BacktestConfig, buy_and_hold, infer_periods_per_year
 from quant.metrics import compare_table, format_table, result_metrics
 from quant.portfolio import (
     ALLOCATIONS,
@@ -195,8 +195,20 @@ def make_config(args: argparse.Namespace, data: pd.DataFrame,
                        ("holding_cost", "holding_cost_annual"), ("holding_side", "holding_cost_side")):
         if getattr(args, arg) is not None:
             d[field] = getattr(args, arg)
+    execution = getattr(args, "execution", None) or "close"
+    if execution == "next_open" and args.command != "portfolio" and "open" not in data.columns:
+        raise SystemExit("--execution next_open은 시가가 있는 단일 종목 OHLCV 데이터에서만 지원합니다 "
+                         "(다종목 종가 패널 전략은 portfolio 명령을 쓰세요)")
     return BacktestConfig(**d, max_leverage=args.leverage, market=market,
-                          periods_per_year=data.attrs["periods_per_year"])
+                          periods_per_year=data.attrs["periods_per_year"], execution=execution)
+
+
+def execution_rule(cfg: BacktestConfig) -> str:
+    """리포트 설정 표의 '체결 규칙' 문구."""
+    if cfg.execution == "next_open":
+        return ("바 t 종가 신호 → 바 t+1 시가 체결 (밤사이 갭은 직전 포지션, 장중 수익은 새 포지션, "
+                "거래비용은 시가 체결 시점에 부과)")
+    return "바 t 종가 신호 → 바 t 종가 체결, 바 t+1 수익부터 반영 (shift 1)"
 
 
 def settings_dict(args: argparse.Namespace, cfg: BacktestConfig, label: str, extra: dict | None = None,
@@ -211,7 +223,7 @@ def settings_dict(args: argparse.Namespace, cfg: BacktestConfig, label: str, ext
     if funding is not None:
         out["펀딩비"] = (f"Binance 실제 펀딩비 {len(funding)}건 (롱 지불 / 숏 수취, 정산 시각 포지션 기준, "
                       "바 안의 정산 합산)")
-    out["체결 규칙"] = "바 t 종가 신호 → 바 t 종가 체결, 바 t+1 수익부터 반영 (shift 1)"
+    out["체결 규칙"] = execution_rule(cfg)
     out.update(extra or {})
     return out
 
@@ -227,8 +239,10 @@ def print_metrics(strat, bench, label: str) -> None:
 
 def source_label(args: argparse.Namespace, funding: pd.Series | None = None) -> str:
     # 실제 펀딩비를 반영한 실행은 results.db에서 구분되도록 '+funding'을 붙인다 (스키마 변경 없이)
+    # 시가 체결(next_open) 실행도 같은 방식으로 '+next_open'을 붙인다
     return (args.source + (f"-{args.binance_market}" if args.source == "binance" else "")
-            + ("+funding" if funding is not None else ""))
+            + ("+funding" if funding is not None else "")
+            + ("+next_open" if getattr(args, "execution", None) == "next_open" else ""))
 
 
 def track_run(args: argparse.Namespace, command: str, data: pd.DataFrame, label: str, cfg: BacktestConfig,
@@ -356,8 +370,11 @@ def cmd_walkforward(args: argparse.Namespace) -> Path:
     return path
 
 
-def load_panel(args: argparse.Namespace) -> tuple[pd.DataFrame, str]:
-    """포트폴리오용 종가 패널 (주식/크립토 모두). (데이터, 라벨) 반환."""
+def load_panel(args: argparse.Namespace) -> tuple[pd.DataFrame, str, pd.DataFrame | None]:
+    """포트폴리오용 종가 패널 (주식/크립토 모두). (데이터, 라벨, 시가 패널 | None) 반환.
+
+    시가 패널은 --execution next_open일 때만 만든다 (종가 패널과 같은 인덱스/컬럼).
+    """
     market = market_of(args)
     use_cache = not args.no_cache
     default = DEFAULT_XSEC_UNIVERSE if market == "stock" else DEFAULT_CRYPTO_UNIVERSE
@@ -379,7 +396,11 @@ def load_panel(args: argparse.Namespace) -> tuple[pd.DataFrame, str]:
     data.attrs["periods_per_year"] = infer_periods_per_year(data.index, market, args.interval)
     if len(data) < 50:
         raise SystemExit(f"데이터가 너무 적습니다 ({len(data)} bars)")
-    return data, f"{len(symbols)} symbols"
+    opens = None
+    if getattr(args, "execution", None) == "next_open":
+        opens = pd.DataFrame({s: f["open"] for s, f in frames.items()}).reindex(index=data.index,
+                                                                                 columns=data.columns)
+    return data, f"{len(symbols)} symbols", opens
 
 
 def parse_strategy_params(items: list[str] | None, names: list[str]) -> dict[str, dict[str, Any]]:
@@ -401,18 +422,19 @@ def cmd_portfolio(args: argparse.Namespace) -> Path:
     unknown = [n for n in names if n not in REGISTRY]
     if unknown or not names:
         raise SystemExit(f"알 수 없는 전략 {unknown}. 사용 가능: {', '.join(list_strategies())}")
-    data, label = load_panel(args)
+    data, label, opens = load_panel(args)
     cfg = make_config(args, data)
     params = parse_strategy_params(args.param, names)
     try:
         strategies = [get_strategy(n, **params[n]) for n in names]
         with warnings.catch_warnings():  # 같은 내용을 아래에서 [경고]로 직접 출력한다
             warnings.simplefilter("ignore", CloseOnlyWarning)
-            pr = run_portfolio(data, strategies, cfg, args.allocation, args.rebalance, args.vol_window)
+            pr = run_portfolio(data, strategies, cfg, args.allocation, args.rebalance, args.vol_window,
+                               opens=opens)
     except (ValueError, KeyError) as e:
         raise SystemExit(str(e)) from e
     bench = buy_and_hold(data, cfg)
-    fee_df = portfolio_fee_sensitivity(data, pr, cfg)
+    fee_df = portfolio_fee_sensitivity(data, pr, cfg, opens=opens)
     pname = f"portfolio[{args.allocation}/{args.rebalance}]"
     notes = [("포트폴리오 성과는 수수료·슬리피지·보유비용을 모두 반영한 값입니다. "
               "Buy & Hold는 비용 없는 종목 동일비중(매 바 리밸런싱) 기준입니다.")]
@@ -438,7 +460,7 @@ def cmd_portfolio(args: argparse.Namespace) -> Path:
                          "배분 / 리밸런싱": f"{args.allocation} / {args.rebalance} (변동성 창 {args.vol_window}바)",
                          "수수료/슬리피지 (편도)": f"{cfg.fee_bps:g} bps / {cfg.slippage_bps:g} bps",
                          "보유비용": f"연 {cfg.holding_cost_annual * 100:g}% ({cfg.holding_cost_side})",
-                         "체결 규칙": "바 t 종가 신호 → 바 t+1 수익부터 반영 (shift 1, 엔진)"},
+                         "체결 규칙": execution_rule(cfg) + " (엔진)"},
                         args.out or REPORT_DIR / default_name, pname, fee_df=fee_df, notes=notes)
     print(f"\n리포트: {path}")
     return path
@@ -556,6 +578,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="|포지션| 상한. max_leverage 파라미터가 있는 전략은 그 값을 우선 사용")
     s.add_argument("--out", help="리포트 경로 (기본: reports/...)")
 
+    # 체결 시점은 엔진을 직접 쓰는 backtest/optimize/walkforward/portfolio 에만 연결한다 (ml은 종가 체결 고정)
+    exe = argparse.ArgumentParser(add_help=False)
+    e = exe.add_argument_group("체결")
+    e.add_argument("--execution", choices=list(EXECUTIONS), default="close",
+                   help="close: 바 t 종가 신호를 바 t 종가에 체결 (기본) / next_open: 바 t+1 시가에 체결 "
+                        "(장 마감 후 신호 → 다음 날 시초가 체결하는 라이브 운용과 같은 가정)")
+
     single = argparse.ArgumentParser(add_help=False)  # 단일 전략 서브커맨드 전용 인자
     t = single.add_argument_group("전략")
     t.add_argument("--strategy", required=True, choices=list_strategies())
@@ -571,10 +600,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(description="quant-lab 백테스트/리서치 CLI")
     sub = p.add_subparsers(dest="command", required=True)
-    sub.add_parser("backtest", parents=[common, single, fund], help="단일 파라미터 백테스트")
-    opt = sub.add_parser("optimize", parents=[common, single, fund], help="그리드 서치 (인샘플)")
-    wfp = sub.add_parser("walkforward", parents=[common, single, fund], help="워크포워드 검증")
-    pf = sub.add_parser("portfolio", parents=[common], help="여러 종목 × 여러 전략 포트폴리오 백테스트")
+    sub.add_parser("backtest", parents=[common, single, fund, exe], help="단일 파라미터 백테스트")
+    opt = sub.add_parser("optimize", parents=[common, single, fund, exe], help="그리드 서치 (인샘플)")
+    wfp = sub.add_parser("walkforward", parents=[common, single, fund, exe], help="워크포워드 검증")
+    pf = sub.add_parser("portfolio", parents=[common, exe], help="여러 종목 × 여러 전략 포트폴리오 백테스트")
     pg = pf.add_argument_group("포트폴리오")
     pg.add_argument("--strategies", required=True,
                     help="콤마 구분 전략 이름 (단일 종목 전략은 종목마다 sleeve 생성). 예: sma_cross,ts_momentum")
