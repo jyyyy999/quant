@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **페이퍼 트레이딩 인프라 추가** (`python run.py live`): 미국 주식 전략을 장 마감 후 평가하고
+  Alpaca 페이퍼 계정으로만 주문한다. `live.db`에 신호·주문·개별 체결과 슬리피지를 기록하며,
+  일일 요약은 콘솔과 `logs/live/`에 남긴다. `--dry-run`은 신호만 저장한다.
+
 - **리서치 리포트 추가** (`quant/research/report.py`,
   `python run.py research-report --run-id <id> [--cost2x-run-id <id>] --criteria research/criteria.yaml`):
   매트릭스 run의 `matrix.parquet`와 조합별 OOS 순수익률로 단일 HTML(`reports/research/<run_id>.html`, 이미지 base64 내장)을 만든다.

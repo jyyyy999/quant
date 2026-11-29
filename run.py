@@ -1,4 +1,4 @@
-"""quant-lab CLI: backtest / optimize / walkforward (리서치 전용, 주문 기능 없음).
+"""quant-lab CLI: backtesting, strategy research, and Alpaca paper trading.
 
 예)
   python run.py backtest --source binance --symbol BTCUSDT --interval 4h --strategy sma_cross
@@ -585,6 +585,9 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--rebalance", choices=list(REBALANCES), default="monthly", help="배분 갱신 주기")
     pg.add_argument("--vol-window", type=int, default=60, help="inv_vol/risk_parity 변동성 추정 창 (바)")
     sub.add_parser("ml", parents=[common, single], help="ML 전략 워크포워드 재학습 + 피처 중요도/IS·OOS 리포트")
+    live = sub.add_parser("live", parents=[single], help="미국 주식 장 마감 후 Alpaca 페이퍼 트레이딩")
+    live.add_argument("--symbols", required=True, help="콤마 구분 미국 주식·ETF 티커 (예: SPY,QQQ)")
+    live.add_argument("--dry-run", action="store_true", help="주문 없이 신호만 기록")
     for sp in (opt, wfp):
         sp.add_argument("--grid", action="append", help="key=v1,v2,... (반복 가능). 생략 시 전략 기본 그리드")
         sp.add_argument("--constraint", help="파라미터 제약식, 예: 'fast < slow' (생략 시 전략 기본값)")
@@ -616,7 +619,18 @@ def main(argv: list[str] | None = None) -> Path | None:
         sys.stdout.reconfigure(errors="replace")
     except AttributeError:
         pass
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "live":
+        from quant.live.broker import AlpacaPaperBroker, BrokerError
+        from quant.live.runner import run_session
+
+        try:
+            strategy = get_strategy(args.strategy, **parse_params(args.param, args.strategy))
+            run_session(strategy, args.symbols.split(","), AlpacaPaperBroker(), dry_run=args.dry_run)
+        except (BrokerError, ValueError) as exc:
+            parser.exit(1, f"{exc}\n")
+        return None
     if args.command == "history":
         return cmd_history(args)
     if args.command == "research":

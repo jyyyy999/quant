@@ -10,6 +10,11 @@ data/*
 
 # 실행 이력 DB (로컬 결과, 커밋하지 않음)
 results.db
+live.db
+live.db-journal
+live.db-wal
+live.db-shm
+logs/
 
 # 로컬 설정
 .claude/settings.local.json
