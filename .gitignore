@@ -21,3 +21,4 @@ logs/
 
 # 리서치 매트릭스 실행 결과 (로컬 결과, 커밋하지 않음)
 research/results/
+.env
