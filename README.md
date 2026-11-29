@@ -22,6 +22,9 @@ Python 3.10 이상을 권장합니다 (3.12에서 테스트됨).
 
 Alpaca **페이퍼** 키를 `APCA_API_KEY_ID`, `APCA_API_SECRET_KEY` 환경변수에 설정합니다.
 주문 및 계좌 API 주소는 `https://paper-api.alpaca.markets`로 고정됩니다.
+`.env`의 `APCA_API_BASE_URL`에 `/v2`를 붙이지 마세요.
+
+현재 서버 구성과 업데이트 절차는 [배포 문서](docs/deploy.md)를 참고하세요.
 
 ```bash
 python run.py live --strategy sma_cross --symbols SPY --dry-run
