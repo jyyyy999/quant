@@ -33,6 +33,11 @@ cron에는 `git pull`을 넣지 않습니다.
 cd ~/quant && git pull && bash -c 'set -a; . ./.env; set +a; .venv/bin/python run.py live --strategy sma_cross --symbols SPY --dry-run'
 ```
 
+`git pull` 후 첫 실행에서 기존 `live.db`의 `fills` 테이블에 `reference_open`, `gap_bps`,
+`execution_slippage_bps` 컬럼이 자동으로 추가됩니다 (없는 컬럼만 추가, 기존 행 보존). 백업이 필요하면 먼저
+`cp live.db live.db.bak`을 실행하세요. 체결일 시가는 Alpaca 시세 API(`https://data.alpaca.markets`, 읽기 전용)에서
+같은 API 키로 조회하므로 서버에서 이 호스트로 나가는 HTTPS가 허용되어야 합니다 (실패 시 yfinance로 대체).
+
 예약 실행의 최근 로그 50줄은 다음 명령으로 확인합니다.
 
 ```bash

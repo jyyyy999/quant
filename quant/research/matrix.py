@@ -41,6 +41,10 @@ matrix.parquet 컬럼:
 고정 연율 보유비용(costs.holding_cost_annual)은 별도로 함께 부과되므로, 이중 계상을 피하려면 0으로 둔다.
 펀딩비 로드 실패 또는 데이터 구간에 펀딩비가 없으면 해당 (종목, 간격)의 모든 조합이 data 단계 실패로 기록된다.
 results.db의 source에는 '+funding'이 붙는다 (예: binance-futures+funding).
+
+체결 시점 (`execution: next_open`, 기본 close): 최상위 키. 엔진의 `BacktestConfig.execution`으로 전달되어
+바 t 종가 신호를 바 t+1 시가에 체결한다 (학습 구간 그리드 서치와 OOS 모두). 종목별 OHLCV의 open을 쓴다.
+results.db의 source에는 '+next_open'이 붙는다. 키를 생략하면 기존 설정 지문·결과와 동일하다.
 """
 
 from __future__ import annotations
@@ -66,7 +70,7 @@ import pandas as pd
 import yaml
 
 from .. import data as qd
-from ..engine import BacktestConfig, infer_periods_per_year
+from ..engine import EXECUTIONS, BacktestConfig, infer_periods_per_year
 from ..metrics import result_metrics
 from ..strategies import REGISTRY
 from ..tracking import ROOT_DIR, RunRecord, record_run
@@ -110,6 +114,7 @@ class MatrixConfig:
     holding_cost_annual: float
     holding_cost_side: str = "both"
     funding: str = "off"              # off | auto (auto: Binance 선물 실제 펀딩비 반영)
+    execution: str = "close"          # close | next_open (BacktestConfig.execution, 기본 close)
     source: str = "synthetic"
     market: str = "crypto"            # synthetic: crypto|stock / binance: futures|spot / yfinance: stock
     bars: int = 2000                  # synthetic 전용
@@ -137,7 +142,8 @@ class MatrixConfig:
     @property
     def source_label(self) -> str:
         base = f"binance-{self.market}" if self.source == "binance" else self.source
-        return base + ("+funding" if self.funding == "auto" else "")
+        return (base + ("+funding" if self.funding == "auto" else "")
+                + ("+next_open" if self.execution == "next_open" else ""))
 
 
 def _resolve(path: str | Path) -> Path:
@@ -269,6 +275,10 @@ def load_config(path: str | Path) -> MatrixConfig:
         raise ValueError("funding: auto는 Binance 선물(data.source: binance, data.market: futures)에서만 "
                          f"지원합니다 (현재: {source}/{market})")
 
+    execution = raw.get("execution", "close")
+    if execution not in EXECUTIONS:
+        raise ValueError(f"execution은 {EXECUTIONS} 중 하나여야 합니다: {execution!r}")
+
     workers = raw.get("workers")
     return MatrixConfig(
         name=str(raw.get("name") or p.stem),
@@ -282,6 +292,7 @@ def load_config(path: str | Path) -> MatrixConfig:
         holding_cost_annual=hold,
         holding_cost_side=side,
         funding=funding,
+        execution=execution,
         source=source,
         market=market,
         bars=int(data.get("bars", 2000)),
@@ -370,7 +381,7 @@ def _run_combo(task: dict[str, Any]) -> dict[str, Any]:
         grid = spec.param_grid or dict(cls.param_grid)
         constraint = spec.constraint if spec.constraint is not None else cls.param_constraint
         cfg = BacktestConfig(**task["costs"], max_leverage=task["max_leverage"], market=task["market"],
-                             periods_per_year=ppy)
+                             periods_per_year=ppy, execution=task.get("execution", "close"))
         wf = walk_forward(df, spec.name, grid, cfg, task["train_days"], task["test_days"], constraint,
                           spec.params, metric=SELECTION_METRIC, funding=funding)
         m = result_metrics(wf.oos)
@@ -631,6 +642,7 @@ def run_matrix(cfg: MatrixConfig, workers: int | None = None, db_path: str | Pat
             continue
         rel = f"oos_returns/{_combo_name(c['idx'], c['strategy'], c['symbol'], c['interval'])}.parquet"
         tasks.append({**key, "spec": c["spec"], "market": cfg.asset_market, "costs": costs,
+                      "execution": cfg.execution,
                       "max_leverage": cfg.max_leverage, "train_days": cfg.train_days, "test_days": cfg.test_days,
                       "oos_rel": rel, "oos_abs": str(run_dir / rel)})
 

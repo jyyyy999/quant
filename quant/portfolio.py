@@ -4,6 +4,7 @@
 전략이 *목표 비중* DataFrame을 내고, 그 비중을 `engine.run_backtest(종가 패널, 비중, cfg)`에 넘긴다.
 → shift(1) 체결, 수수료·슬리피지·보유비용(펀딩/대차), 레버리지 상한은 모두 엔진이 처리한다
    (이 모듈은 비용을 따로 계산하지 않으며 engine.py / metrics.py를 수정하지 않고 import만 한다).
+   cfg.execution="next_open"이면 `run_portfolio(opens=시가 패널)`을 함께 넘겨 바 t+1 시가 체결로 계산한다.
 
 구성
 ----
@@ -150,13 +151,14 @@ def book_config(cfg: BacktestConfig, strategies: Sequence[Strategy | str]) -> Ba
 
 
 def _sleeve_gross_returns(closes: pd.DataFrame, sleeves: dict[str, tuple[Strategy, pd.DataFrame]],
-                          cfg: BacktestConfig) -> pd.DataFrame:
-    """sleeve별 총수익률(비용 0). 엔진을 그대로 호출해 shift(1)/레버리지 규칙이 동일하다."""
+                          cfg: BacktestConfig, opens: pd.DataFrame | None = None) -> pd.DataFrame:
+    """sleeve별 총수익률(비용 0). 엔진을 그대로 호출해 shift(1)/레버리지/체결 시점 규칙이 동일하다."""
     free = replace(cfg, fee_bps=0.0, slippage_bps=0.0, holding_cost_annual=0.0)
     cols = {}
     for name, (strat, panel) in sleeves.items():
         used = [c for c in panel.columns if (panel[c] != 0).any()] or [panel.columns[0]]
-        res = run_backtest(closes[used], panel[used], effective_config(strat, free))
+        res = run_backtest(closes[used], panel[used], effective_config(strat, free),
+                           opens=None if opens is None else opens[used])
         cols[name] = res.gross_returns
     return pd.DataFrame(cols, index=closes.index)
 
@@ -256,7 +258,7 @@ def _shares_and_dates(rets: pd.DataFrame, method: str, freq: str,
 # ---------------------------------------------------------------------------
 def run_portfolio(closes: pd.DataFrame, strategies: Sequence[Strategy | str], cfg: BacktestConfig,
                   allocation: str = "equal", rebalance: str = "monthly",
-                  vol_window: int = 60) -> PortfolioResult:
+                  vol_window: int = 60, opens: pd.DataFrame | None = None) -> PortfolioResult:
     """종가 패널 × 전략들 → 포트폴리오 백테스트.
 
     closes   : 종가 패널 (인덱스=시간, 컬럼=종목). 상장 전 구간은 NaN.
@@ -265,6 +267,9 @@ def run_portfolio(closes: pd.DataFrame, strategies: Sequence[Strategy | str], cf
     allocation: 'equal' | 'inv_vol' | 'risk_parity'
     rebalance: 'daily' | 'weekly' | 'monthly'
     vol_window: inv_vol / risk_parity 의 변동성·공분산 추정 창 (바 개수, ≥ 2)
+    opens    : 시가 패널 (closes와 같은 인덱스/컬럼). cfg.execution="next_open"에 필요하며
+               (없으면 엔진이 ValueError), sleeve 총수익률과 합산 포지션 모두 시가 체결로 계산한다.
+               신호는 여전히 종가 패널만으로 계산한다. execution="close"이면 무시한다.
     """
     if not isinstance(closes, pd.DataFrame) or closes.shape[1] < 1:
         raise ValueError("closes는 열이 하나 이상인 종가 패널 DataFrame이어야 합니다")
@@ -283,7 +288,13 @@ def run_portfolio(closes: pd.DataFrame, strategies: Sequence[Strategy | str], cf
         warnings.warn(f"{', '.join(close_only)}: high/low가 필요한 전략을 종가 패널로 실행합니다 "
                       "(open/high/low = close, '종가 채널' 변형 — 실제 고가/저가 기준 결과와 다릅니다)",
                       CloseOnlyWarning, stacklevel=2)
-    rets = _sleeve_gross_returns(closes, sleeves, cfg)
+    if cfg.execution == "close":
+        opens = None
+    elif opens is None:
+        raise ValueError("execution='next_open' 포트폴리오에는 시가 패널(opens)이 필요합니다")
+    else:
+        opens = opens.reindex(index=closes.index, columns=closes.columns)
+    rets = _sleeve_gross_returns(closes, sleeves, cfg, opens)
     shares, dates = _shares_and_dates(rets, allocation, rebalance, vol_window)
 
     target = pd.DataFrame(0.0, index=closes.index, columns=closes.columns)
@@ -292,19 +303,21 @@ def run_portfolio(closes: pd.DataFrame, strategies: Sequence[Strategy | str], cf
 
     prices = closes.copy()
     prices.attrs.update(closes.attrs)
-    res = run_backtest(prices, target, book_config(cfg, strategies))
+    res = run_backtest(prices, target, book_config(cfg, strategies), opens=opens)
     return PortfolioResult(res, shares, rets, dates, allocation, rebalance, close_only)
 
 
 def portfolio_fee_sensitivity(closes: pd.DataFrame, pr: PortfolioResult, cfg: BacktestConfig,
-                              multipliers: tuple[float, ...] = (1.0, 2.0, 3.0)) -> pd.DataFrame:
+                              multipliers: tuple[float, ...] = (1.0, 2.0, 3.0),
+                              opens: pd.DataFrame | None = None) -> pd.DataFrame:
     """합산 목표 비중을 고정한 채 수수료+슬리피지만 1x/2x/3x로 바꿔 재평가 (research.fee_sensitivity와 같은 열).
 
-    레버리지 상한은 결과에 저장된 설정(book_config)을 써서 합산 비중이 다시 클리핑되지 않는다.
+    레버리지 상한·체결 시점은 결과에 저장된 설정(book_config)을 써서 합산 비중이 다시 클리핑되지 않는다.
+    opens: execution="next_open"으로 돌린 결과라면 run_portfolio에 준 것과 같은 시가 패널.
     """
     rows = []
     for m in multipliers:
-        met = result_metrics(run_backtest(closes, pr.result.targets, pr.result.config.scaled(m)))
+        met = result_metrics(run_backtest(closes, pr.result.targets, pr.result.config.scaled(m), opens=opens))
         rows.append({"cost_mult": m, "fee_bps": cfg.fee_bps * m, "slippage_bps": cfg.slippage_bps * m,
                      "total_return": met["total_return"], "cagr": met["cagr"],
                      "sharpe": met["sharpe"], "max_drawdown": met["max_drawdown"]})

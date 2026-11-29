@@ -44,6 +44,17 @@ def prices_of(data: Data) -> pd.Series | pd.DataFrame:
     return data["close"] if "close" in data.columns else data
 
 
+def engine_prices(data: Data, cfg: BacktestConfig) -> pd.Series | pd.DataFrame:
+    """엔진에 넘길 가격. execution="next_open"이면 시가가 필요하므로 OHLCV 프레임을 그대로 넘긴다.
+
+    종가 패널(다종목)은 시가가 없으므로 그대로 넘기고, 엔진이 next_open에서 ValueError를 낸다.
+    execution="close"이면 prices_of(data)와 같다 (기존 결과 유지).
+    """
+    if cfg.execution == "next_open" and {"open", "close"} <= set(data.columns):
+        return data
+    return prices_of(data)
+
+
 def effective_config(strategy: Strategy, cfg: BacktestConfig) -> BacktestConfig:
     """전략이 max_leverage 파라미터를 가지면 엔진 레버리지 상한을 그 값으로 맞춘다."""
     if "max_leverage" in strategy.params:
@@ -63,7 +74,7 @@ def run_strategy(data: Data, strategy: Strategy, cfg: BacktestConfig,
     target = strategy.generate(hist)
     if start is not None:
         target = target[target.index >= start]
-    prices = prices_of(slice_time(hist, start, None))
+    prices = engine_prices(slice_time(hist, start, None), cfg)
     prices.attrs.update(data.attrs)
     return run_backtest(prices, target, effective_config(strategy, cfg), funding)
 
@@ -183,14 +194,16 @@ def walk_forward(data: Data, strategy_name: str, grid: dict[str, list], cfg: Bac
     target = target[~target.index.duplicated(keep="first")]
     oos_start = windows[0]["train_end"]
     oos_data = slice_time(data, oos_start, windows[-1]["test_end"])
-    prices = prices_of(oos_data)
+    prices = engine_prices(oos_data, cfg)
     prices.attrs.update(data.attrs)
     # 레버리지 상한은 그리드/기본값 중 최댓값 기준 (전략이 스스로 크기를 제한함)
     lev_values = grid.get("max_leverage") or [(base_params or {}).get(
         "max_leverage", get_strategy(strategy_name).params.get("max_leverage", cfg.max_leverage))]
     lev_cfg = replace(cfg, max_leverage=float(max(lev_values)))
     oos = run_backtest(prices, target, lev_cfg, funding)
-    bench = buy_and_hold(prices, cfg)  # 비교 기준 B&H는 비용(펀딩 포함) 없음
+    bench_prices = prices_of(oos_data)  # B&H는 체결 시점과 무관하게 종가 기준
+    bench_prices.attrs.update(data.attrs)
+    bench = buy_and_hold(bench_prices, cfg)  # 비교 기준 B&H는 비용(펀딩 포함) 없음
     return WalkForwardResult(pd.DataFrame(windows), oos, bench, target, prices, funding)
 
 

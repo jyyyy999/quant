@@ -1,10 +1,26 @@
-"""SQLite journal for signals, durable order intents, and individual fills."""
+"""SQLite journal for signals, durable order intents, and individual fills.
+
+Fill cost columns (side sign s = +1 for buys, -1 for sells; positive is always unfavourable):
+
+- expected_price         signal session close (the price the backtest assumes with execution="close")
+- slippage               s * (price - expected_price): total deviation from the signal close, in price units.
+                         Orders are placed after the close and fill at the next session's open, so this
+                         includes the overnight gap; it is not the execution cost on its own.
+- slippage_bps           10_000 * slippage / expected_price (total deviation from the signal close)
+- reference_open         actual (unadjusted) open of the fill session. NULL until a later run looks it up.
+- gap_bps                10_000 * s * (reference_open - expected_price) / expected_price: signal close -> open
+- execution_slippage_bps 10_000 * s * (price - reference_open) / expected_price: fill price vs session open
+
+All bps columns share the signal close as denominator, so slippage_bps = gap_bps + execution_slippage_bps
+exactly. gap_bps and execution_slippage_bps stay NULL while reference_open is NULL.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import sqlite3
 from decimal import Decimal
+from math import isfinite
 
 TERMINAL = {"filled", "canceled", "expired", "rejected", "replaced"}
 
@@ -24,9 +40,25 @@ CREATE TABLE IF NOT EXISTS orders (
 CREATE TABLE IF NOT EXISTS fills (
     id TEXT PRIMARY KEY, client_order_id TEXT NOT NULL REFERENCES orders(client_order_id),
     filled_at TEXT NOT NULL, session TEXT NOT NULL, qty TEXT NOT NULL, price REAL NOT NULL,
-    expected_price REAL NOT NULL, slippage REAL NOT NULL, slippage_bps REAL NOT NULL
+    expected_price REAL NOT NULL, slippage REAL NOT NULL, slippage_bps REAL NOT NULL,
+    reference_open REAL, gap_bps REAL, execution_slippage_bps REAL
 );
 """
+
+# Columns added after the first deployment. Older live.db files get them via ALTER TABLE (rows are kept).
+FILL_MIGRATIONS = (("reference_open", "REAL"), ("gap_bps", "REAL"), ("execution_slippage_bps", "REAL"))
+
+
+def side_sign(side: str) -> int:
+    return 1 if side == "buy" else -1
+
+
+def split_slippage(side: str, expected_price: float, reference_open: float, price: float) -> tuple[float, float]:
+    """Return (gap_bps, execution_slippage_bps) whose sum is slippage_bps (see the module docstring)."""
+    sign = side_sign(side)
+    gap = 10_000 * sign * (reference_open - expected_price) / expected_price
+    execution = 10_000 * sign * (price - reference_open) / expected_price
+    return gap, execution
 
 
 class Journal:
@@ -35,6 +67,14 @@ class Journal:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys = ON")
         db.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(fills)")}
+        with self.db:
+            for name, kind in FILL_MIGRATIONS:
+                if name not in columns:
+                    self.db.execute(f"ALTER TABLE fills ADD COLUMN {name} {kind}")
 
     def record_signals(self, timestamp, session, strategy, dry_run, weights, prices) -> dict[str, int]:
         with self.db:
@@ -91,9 +131,10 @@ class Journal:
         with self.db:
             for fill, session in fills:
                 price = float(fill["price"])
-                slippage = (price - expected) * (1 if order["side"] == "buy" else -1)
+                slippage = (price - expected) * side_sign(order["side"])
                 self.db.execute(
-                    "INSERT INTO fills VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                    "INSERT INTO fills (id, client_order_id, filled_at, session, qty, price, expected_price,"
+                    " slippage, slippage_bps) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
                     (fill["id"], client_id, fill["transaction_time"], session, fill["qty"], price,
                      expected, slippage, 10_000 * slippage / expected),
                 )
@@ -105,13 +146,35 @@ class Journal:
                 " WHERE client_order_id = ? AND reconciled = 0", (remote["id"], status, complete, client_id),
             )
 
+    def fills_missing_reference(self, account_id) -> list[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT f.id, f.session, o.symbol FROM fills AS f JOIN orders AS o USING (client_order_id)"
+            " WHERE o.account_id = ? AND f.reference_open IS NULL ORDER BY f.session, f.id", (account_id,),
+        ).fetchall()
+
+    def record_reference_open(self, fill_id, reference_open) -> None:
+        reference_open = float(reference_open)
+        if not isfinite(reference_open) or reference_open <= 0:
+            raise ValueError(f"Invalid reference open for fill {fill_id}: {reference_open}")
+        row = self.db.execute(
+            "SELECT f.price, f.expected_price, o.side FROM fills AS f JOIN orders AS o USING (client_order_id)"
+            " WHERE f.id = ?", (fill_id,),
+        ).fetchone()
+        gap, execution = split_slippage(row["side"], row["expected_price"], reference_open, row["price"])
+        with self.db:
+            self.db.execute(
+                "UPDATE fills SET reference_open = ?, gap_bps = ?, execution_slippage_bps = ?"
+                " WHERE id = ? AND reference_open IS NULL", (reference_open, gap, execution, fill_id),
+            )
+
     def daily_activity(self, account_id, session) -> tuple[list[dict], list[dict]]:
         orders = self.db.execute(
             "SELECT client_order_id, symbol, side, qty, status, error FROM orders"
             " WHERE account_id = ? AND session = ? ORDER BY rowid", (account_id, session),
         )
         fills = self.db.execute(
-            "SELECT o.symbol, o.side, f.filled_at, f.qty, f.price, f.expected_price, f.slippage_bps"
+            "SELECT o.symbol, o.side, f.filled_at, f.qty, f.price, f.expected_price, f.slippage_bps,"
+            " f.reference_open, f.gap_bps, f.execution_slippage_bps"
             " FROM fills AS f JOIN orders AS o USING (client_order_id)"
             " WHERE o.account_id = ? AND f.session = ? ORDER BY f.filled_at", (account_id, session),
         )

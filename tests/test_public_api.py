@@ -12,8 +12,8 @@ from quant.strategies import base
 
 SIGNATURES = {
     engine.run_backtest: "(prices: 'pd.Series | pd.DataFrame', target: 'pd.Series | pd.DataFrame', "
-                         "config: 'BacktestConfig | None' = None, funding: 'pd.Series | None' = None) "
-                         "-> 'BacktestResult'",
+                         "config: 'BacktestConfig | None' = None, funding: 'pd.Series | None' = None, "
+                         "opens: 'pd.Series | pd.DataFrame | None' = None) -> 'BacktestResult'",
     engine.buy_and_hold: "(prices: 'pd.Series | pd.DataFrame', config: 'BacktestConfig | None' = None) "
                          "-> 'BacktestResult'",
     engine.infer_periods_per_year: "(index: 'pd.DatetimeIndex', market: 'str' = 'crypto', "
@@ -41,10 +41,17 @@ def test_function_signatures_are_pinned():
 def test_config_and_result_fields_are_pinned():
     assert [f.name for f in dataclasses.fields(engine.BacktestConfig)] == [
         "fee_bps", "slippage_bps", "holding_cost_annual", "holding_cost_side", "max_leverage",
-        "periods_per_year", "market"]
+        "periods_per_year", "market", "execution"]
+    assert engine.BacktestConfig().execution == "close"
+    assert engine.EXECUTIONS == ("close", "next_open")
     assert [f.name for f in dataclasses.fields(engine.BacktestResult)] == [
         "returns", "gross_returns", "trading_costs", "holding_costs", "equity", "positions", "targets",
         "turnover", "trades", "periods_per_year", "config"]
+
+
+def test_engine_exports_are_pinned():
+    assert engine.__all__ == ["BacktestConfig", "BacktestResult", "run_backtest", "buy_and_hold",
+                              "infer_periods_per_year", "extract_trades", "DAYS_PER_YEAR", "EXECUTIONS"]
 
 
 def test_metric_keys_are_pinned(crypto_df):

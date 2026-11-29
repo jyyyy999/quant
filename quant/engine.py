@@ -8,6 +8,20 @@
 바 t의 수익률 r[t] = close[t]/close[t-1] - 1 은 position[t] (= target[t-1])만 곱해지므로
 target[t] 이후 값이 과거 수익률에 영향을 줄 수 없다. (tests/test_lookahead.py 참고)
 
+체결 시점 (`BacktestConfig.execution`)
+-------------------------------------
+- "close" (기본): 위 규약 그대로. 바 t 종가 신호 → 바 t 종가 체결.
+- "next_open": 바 t 종가 신호 → 바 t+1 *시가* 체결 (장 마감 후 신호를 내고 다음 날 시초가에 체결되는 라이브 운용).
+  position[t] = target[t-1] 은 그대로지만, 이 비중은 바 t의 시가부터만 보유한다. 바 t의 수익률은 두 구간의 복리다:
+      overnight: 직전 비중 position[t-1] × (open[t]/close[t-1] − 1)
+      intraday : 새 비중 position[t]   × (close[t]/open[t] − 1)
+      gross[t] = (1 + Σ position[t-1]·r_overnight[t]) × (1 + Σ position[t]·r_intraday[t]) − 1
+  → 시가에 줄이거나 청산한 포지션은 그날 장중 수익을 받지 않고, 새로 잡은 포지션은 밤사이 갭을 받지 않는다.
+  거래비용은 시가 체결이 일어난 바 t에 회전율 |position[t] − position[t-1]| 기준으로 부과한다 (close와 같은 시계열).
+  보유비용·펀딩비는 close와 같은 방식(바 t에 position[t] 기준)으로 부과한다.
+  시가가 필요하므로 OHLCV DataFrame 또는 `run_backtest(opens=...)`가 없으면 ValueError.
+  룩어헤드 없음: open[t]은 바 t의 수익률 계산에만 쓰이며 target(신호)에는 쓰이지 않는다.
+
 비용
 ----
 - 거래비용: 회전율 |position[t] - position[t-1]| × (fee_bps + slippage_bps) / 1e4
@@ -27,7 +41,8 @@ target[t] 이후 값이 과거 수익률에 영향을 줄 수 없다. (tests/tes
 
 단순화 가정 (README에도 명시)
 - 목표 비중이 변하지 않으면 거래가 없다고 본다 (가격 드리프트로 인한 비중 변화의 리밸런싱 비용 무시).
-- 체결가는 신호 바의 종가 + 슬리피지(bps). 시장 충격, 부분 체결, 강제청산은 모델링하지 않는다.
+- 체결가는 신호 바의 종가(next_open이면 다음 바 시가) + 슬리피지(bps). 시장 충격, 부분 체결, 강제청산은
+  모델링하지 않는다.
 - 거래비용은 해당 바 수익률에서 가산적으로 차감한다: net[t] = pos[t]·r[t] − 비용[t] − 보유비용[t].
   따라서 Σ거래비용 = Σ회전율 × 편도비용 이 정확히 성립하고, 복리 자산곡선에서의 비용 효과는
   (1 − 편도비용)^회전율 과 2차 항(비용×수익률) 차이만 난다.
@@ -39,7 +54,7 @@ target[t] 이후 값이 과거 수익률에 영향을 줄 수 없다. (tests/tes
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import pandas as pd
@@ -47,9 +62,10 @@ import pandas as pd
 from .data import interval_to_timedelta
 
 __all__ = ["BacktestConfig", "BacktestResult", "run_backtest", "buy_and_hold",
-           "infer_periods_per_year", "extract_trades", "DAYS_PER_YEAR"]
+           "infer_periods_per_year", "extract_trades", "DAYS_PER_YEAR", "EXECUTIONS"]
 
 DAYS_PER_YEAR = {"crypto": 365.0, "stock": 252.0}
+EXECUTIONS = ("close", "next_open")
 STOCK_HOURS_PER_DAY = 6.5
 
 
@@ -97,6 +113,11 @@ class BacktestConfig:
     max_leverage: float = 1.0       # |포지션| 상한 (종목 합계 기준)
     periods_per_year: float | None = None
     market: str = "crypto"
+    execution: str = "close"        # "close": 바 t 종가 체결 | "next_open": 바 t+1 시가 체결 (모듈 docstring)
+
+    def __post_init__(self) -> None:
+        if self.execution not in EXECUTIONS:
+            raise ValueError(f"execution은 {EXECUTIONS} 중 하나여야 합니다: {self.execution!r}")
 
     @property
     def cost_rate(self) -> float:
@@ -104,9 +125,8 @@ class BacktestConfig:
         return (self.fee_bps + self.slippage_bps) / 1e4
 
     def scaled(self, mult: float) -> BacktestConfig:
-        """수수료·슬리피지를 mult배 한 설정 (비용 민감도 분석용)."""
-        return BacktestConfig(self.fee_bps * mult, self.slippage_bps * mult, self.holding_cost_annual,
-                              self.holding_cost_side, self.max_leverage, self.periods_per_year, self.market)
+        """수수료·슬리피지를 mult배 한 설정 (비용 민감도 분석용). 나머지 필드(execution 포함)는 유지."""
+        return replace(self, fee_bps=self.fee_bps * mult, slippage_bps=self.slippage_bps * mult)
 
 
 @dataclass
@@ -142,6 +162,25 @@ def _as_frame(x: pd.Series | pd.DataFrame, name: str = "asset") -> pd.DataFrame:
     if isinstance(x, pd.Series):
         return x.to_frame(name if x.name is None else str(x.name))
     return x
+
+
+def _open_frame(opens: pd.Series | pd.DataFrame, close: pd.DataFrame) -> pd.DataFrame:
+    """시가를 종가 프레임과 같은 인덱스·컬럼으로 맞춘다. 종가가 있는데 시가가 없거나 0 이하면 ValueError."""
+    if isinstance(opens, pd.Series):
+        if close.shape[1] != 1:
+            raise ValueError("다종목 종가 패널에는 같은 컬럼의 시가 DataFrame(opens)이 필요합니다")
+        opn = opens.to_frame(close.columns[0])
+    elif isinstance(opens, pd.DataFrame):
+        opn = opens
+    else:
+        raise TypeError("opens는 pd.Series 또는 pd.DataFrame이어야 합니다")
+    opn = opn.reindex(index=close.index, columns=close.columns).astype(float)
+    missing = close.notna() & ~(opn > 0)
+    if missing.to_numpy().any():
+        col = missing.any().idxmax()
+        at = missing[col].idxmax()
+        raise ValueError(f"execution='next_open': 종가가 있는 바에 유효한 시가가 없습니다 ({col} @ {at})")
+    return opn
 
 
 def _utc_ns(index: pd.DatetimeIndex) -> np.ndarray:
@@ -192,10 +231,12 @@ def run_backtest(
     target: pd.Series | pd.DataFrame,
     config: BacktestConfig | None = None,
     funding: pd.Series | None = None,
+    opens: pd.Series | pd.DataFrame | None = None,
 ) -> BacktestResult:
     """목표 포지션 시계열로 백테스트를 실행한다. ⚠️ 공개 API — 변경 시 리뷰 필수.
 
-    prices : 종가 Series(단일 종목) / 종가 DataFrame(다종목, 컬럼=종목) / OHLCV DataFrame(close만 사용)
+    prices : 종가 Series(단일 종목) / 종가 DataFrame(다종목, 컬럼=종목) / OHLCV DataFrame
+             (close만 사용, config.execution="next_open"이면 open도 사용)
     target : 목표 포지션 (shift 전, 바 t 종가 기준). 단일 종목은 Series, 다종목은 종목별 비중 DataFrame.
              인덱스가 prices와 다르면 prices 인덱스로 맞추고 빈 곳은 0.
     config : 비용/레버리지 설정. 연율화 계수는 config.periods_per_year → 없으면 인덱스로 추론.
@@ -203,18 +244,29 @@ def run_backtest(
              값=정산당 펀딩비 (0.0001 = 0.01%; `data.load_binance_funding(...)["funding_rate"]` 형식).
              각 정산 시각에 보유 중인 포지션 × 펀딩비를 부과한다 (롱은 양의 펀딩비 지불, 숏은 수취).
              바 안의 정산들은 합산하며 `holding_costs`에 포함된다. None이면 기존 결과와 완전히 동일.
+    opens  : 시가 (config.execution="next_open" 전용). 종가 Series/패널을 넘길 때 같은 모양(인덱스·컬럼)의
+             시가를 준다. OHLCV DataFrame이면 open 열을 쓰므로 주지 않는다. execution="close"에서는 무시한다.
+             종가가 있는 바에 시가가 없으면 ValueError.
     반환   : BacktestResult (position = target.shift(1) 적용 후 결과)
     """
     cfg = config or BacktestConfig()
+    next_open = cfg.execution == "next_open"
     market = getattr(prices, "attrs", {}).get("market", cfg.market)
     if _is_ohlcv(prices):
-        # OHLCV 프레임은 target 형태와 무관하게 항상 close만 쓴다
+        # OHLCV 프레임은 target 형태와 무관하게 항상 close만 쓴다 (next_open이면 open도)
         # (이전 버전: DataFrame target이면 open/high/low/volume까지 '종목'으로 취급하던 버그)
+        if next_open:
+            if opens is not None:
+                raise ValueError("OHLCV 입력에는 opens를 따로 주지 않습니다 (open 열을 사용)")
+            opens = prices["open"]
         prices = prices["close"]
         if isinstance(target, pd.DataFrame):
             if target.shape[1] != 1:
                 raise ValueError("OHLCV 단일 종목에는 Series 또는 1열 DataFrame target만 허용됩니다")
             target = target.iloc[:, 0]
+    elif next_open and opens is None:
+        raise ValueError("execution='next_open'에는 시가가 필요합니다: OHLCV DataFrame을 넘기거나 "
+                         "opens=로 종가와 같은 모양의 시가를 주세요 (종가 Series/패널만으로는 불가)")
     close = _as_frame(prices, "asset").astype(float)
     tgt = _as_frame(target, close.columns[0]).reindex(close.index)
     if isinstance(target, pd.Series):
@@ -237,9 +289,18 @@ def run_backtest(
     # -------------------------------------------------------------------------
 
     asset_ret = close.pct_change(fill_method=None).fillna(0.0)
-    gross_ret = (pos * asset_ret).sum(axis=1)
+    if next_open:
+        opn = _open_frame(opens, close)
+        # 바 t: 직전 비중 pos[t-1]이 close[t-1]→open[t], 새 비중 pos[t]가 open[t]→close[t] 구간을 받는다
+        gap_ret = (opn / close.shift(1) - 1.0).fillna(0.0)
+        intra_ret = (close / opn - 1.0).fillna(0.0)
+        prev_pos = pos.shift(1).fillna(0.0)
+        gross_ret = ((1.0 + (prev_pos * gap_ret).sum(axis=1))
+                     * (1.0 + (pos * intra_ret).sum(axis=1)) - 1.0)
+    else:
+        gross_ret = (pos * asset_ret).sum(axis=1)
 
-    # 회전율: 포지션 변화량. 바 t의 포지션 변화는 바 t-1 종가에 체결된 거래이며
+    # 회전율: 포지션 변화량. 바 t의 포지션 변화는 바 t-1 종가(next_open이면 바 t 시가)에 체결된 거래이며
     # 그 비용은 바 t 수익률에서 차감한다.
     turnover = pos.diff().abs().sum(axis=1)
     turnover.iloc[0] = pos.iloc[0].abs().sum()
@@ -276,7 +337,10 @@ def run_backtest(
         net.loc[first:] = 0.0
         net.loc[first] = -1.0
 
-    trades = extract_trades(pos, asset_ret, cfg, ppy, funding_rate)
+    if next_open:
+        trades = _extract_trades(pos, intra_ret, cfg, ppy, funding_rate, gap_ret)
+    else:
+        trades = extract_trades(pos, asset_ret, cfg, ppy, funding_rate)
     return BacktestResult(net, gross_ret, trading_cost, holding_cost, equity, pos, tgt,
                           turnover, trades, ppy, cfg)
 
@@ -291,6 +355,20 @@ def extract_trades(pos: pd.DataFrame, asset_ret: pd.DataFrame, cfg: BacktestConf
     - return    : 포지션 크기와 무관한 '단위 노출' 기준 수익률
                   = Π(1 + 방향×r − 보유비용 − 방향×펀딩비 − [첫 바]진입비용) × (1 − 청산비용) − 1
     funding_rate: 바별로 합산된 펀딩비 (pos와 같은 인덱스, 선택). None이면 펀딩 없음.
+    (execution="close" 기준. next_open 결과의 trades는 run_backtest가 시가 체결 기준으로 따로 계산한다.)
+    """
+    return _extract_trades(pos, asset_ret, cfg, ppy, funding_rate)
+
+
+def _extract_trades(pos: pd.DataFrame, asset_ret: pd.DataFrame, cfg: BacktestConfig, ppy: float,
+                    funding_rate: pd.Series | None = None,
+                    gap_ret: pd.DataFrame | None = None) -> pd.DataFrame:
+    """extract_trades 구현. gap_ret이 주어지면 execution="next_open" 기준이다:
+
+    asset_ret = 장중(open→close) 수익률, gap_ret = 밤사이(close[t-1]→open[t]) 수익률.
+    첫 보유 바 i의 시가에 진입하고 마지막 보유 바 j 다음 바의 시가에 청산하므로
+    return = Π_{i..j}(1 + 방향×r장중 − 보유비용 − 방향×펀딩비 − [첫 바]진입비용) × Π_{i+1..j+1}(1 + 방향×r갭)
+             × (1 − 청산비용) − 1,  entry_time = idx[i], exit_time = idx[j+1] (데이터 끝까지 보유 중이면 idx[j]).
     """
     records = []
     c = cfg.cost_rate
@@ -300,6 +378,7 @@ def extract_trades(pos: pd.DataFrame, asset_ret: pd.DataFrame, cfg: BacktestConf
     for col in pos.columns:
         p = pos[col].to_numpy()
         r = asset_ret[col].to_numpy()
+        g = None if gap_ret is None else gap_ret[col].to_numpy()
         sign = np.sign(np.where(np.abs(p) < 1e-12, 0.0, p))
         n = len(sign)
         i = 0
@@ -319,14 +398,20 @@ def extract_trades(pos: pd.DataFrame, asset_ret: pd.DataFrame, cfg: BacktestConf
             factors = 1.0 + seg - h - s * fr[i:j + 1]
             factors[0] -= c
             is_open = j == n - 1
-            ret = float(np.prod(factors) * (1.0 if is_open else (1.0 - c)) - 1.0)
+            growth = np.prod(factors)
+            if g is None:
+                entry, exit_ = (idx[i - 1] if i > 0 else idx[i]), idx[j]
+            else:  # next_open: 밤사이 갭은 진입 다음 바부터 청산 바(j+1)까지
+                growth = growth * np.prod(1.0 + s * g[i + 1:j + 2])
+                entry, exit_ = idx[i], idx[j] if is_open else idx[j + 1]
+            ret = float(growth * (1.0 if is_open else (1.0 - c)) - 1.0)
             records.append({
                 "symbol": col,
                 "direction": "long" if s > 0 else "short",
-                "entry_time": idx[i - 1] if i > 0 else idx[i],
-                "exit_time": idx[j],
+                "entry_time": entry,
+                "exit_time": exit_,
                 "bars": j - i + 1,
-                "holding_days": (idx[j] - (idx[i - 1] if i > 0 else idx[i])).total_seconds() / 86400,
+                "holding_days": (exit_ - entry).total_seconds() / 86400,
                 "avg_size": float(np.mean(np.abs(p[i:j + 1]))),
                 "return": ret,
                 "open": is_open,

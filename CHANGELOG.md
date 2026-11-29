@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+### ⚠️ 공개 API 변경 (리뷰 필수): 백테스트 체결 시점 옵션 `execution`
+- **`BacktestConfig.execution: "close" | "next_open"`** 필드 추가 (마지막 필드, 기본 `"close"`). 잘못된 값은 `ValueError`.
+  `engine.EXECUTIONS = ("close", "next_open")`를 `__all__`에 추가.
+  - `"close"`(기본): 기존과 동일 — 바 t 종가 신호를 바 t 종가에 체결. **기존 결과와 비트 단위로 같다**
+    (`tests/test_engine_next_open.py::test_close_execution_default_is_bit_identical`).
+  - `"next_open"`: 바 t 종가 신호 → 바 t+1 시가 체결. 직전 비중이 close[t]→open[t+1], 새 비중이 open[t+1]→close[t+1]
+    구간을 받고 두 구간을 복리로 합친다. 수수료·슬리피지는 시가 체결 바에 회전율 기준으로 부과, 보유비용·펀딩비는 기존 방식 그대로.
+    거래 목록(trades)은 시가 진입·시가 청산 기준 (entry_time = 첫 보유 바, exit_time = 청산 시가 바).
+- **`run_backtest(..., opens=None)`** 키워드 추가: 종가 Series/패널에 next_open을 쓸 때 같은 모양의 시가. OHLCV 입력은 open 열을 쓴다.
+  시가가 없는 입력(종가 Series/패널)에 next_open을 주면 `ValueError`. execution="close"에서는 무시.
+- `BacktestConfig.scaled()`가 `execution`을 포함한 나머지 필드를 유지하도록 `dataclasses.replace`로 바뀌었다 (값은 동일).
+- 전달: `research.run_strategy`/`walk_forward`/`fee_sensitivity`/`oos_fee_sensitivity`는 next_open이면 OHLCV를 엔진에 넘긴다
+  (`research.engine_prices`). `run_portfolio(..., opens=)`, `portfolio_fee_sensitivity(..., opens=)` 추가.
+  CLI `--execution {close,next_open}` (backtest/optimize/walkforward/portfolio, 기본 close; ml은 미지원),
+  리서치 매트릭스 최상위 키 `execution` (기본 close, 생략 시 설정 지문 불변). next_open 실행은 `results.db` source에 `+next_open`.
+- 기존 연구 결과(`research/hypotheses/h1_result.md`)는 다시 돌리지 않았다. next_open 평가는 새 가설로 사전 등록 후 진행한다.
+- 테스트: `tests/test_engine_next_open.py`(손계산: 진입·부분 축소·전량 청산·리밸런싱·비용 시점, 복리 결합, 기본값 동일성,
+  research/portfolio/CLI/matrix 전달), `tests/test_lookahead_next_open.py`(next_open 룩어헤드), `tests/test_public_api.py` 갱신.
+
+### 라이브 저널: 체결 비용을 밤사이 갭과 실제 체결 슬리피지로 분리
+- `fills`에 `reference_open`(체결일의 실제 비수정 시가), `gap_bps`(신호 종가 → 체결일 시가),
+  `execution_slippage_bps`(체결가 vs 체결일 시가) 컬럼 추가. 매수·매도 모두 양수 = 불리, 분모는 신호 종가로 통일해
+  `slippage_bps = gap_bps + execution_slippage_bps`가 정확히 성립한다. 기존 `slippage`/`slippage_bps`는 "신호 종가 대비 총 괴리"로
+  이름·값 그대로 (정의를 `quant/live/journal.py` docstring에 명시).
+- `reference_open`은 다음 실행의 `_sync_pending`에서 채운다: Alpaca 시세 API 일봉(`adjustment=raw`, 읽기 전용) 우선,
+  실패 시 yfinance `auto_adjust=False`. 못 구하면 NULL로 두고 다음 실행에서 재시도 (일일 요약 `reference_open_missing`).
+  주문은 여전히 고정된 페이퍼 엔드포인트로만 나간다 (`broker.py` 변경 없음).
+- **마이그레이션**: 기존 `live.db`를 열면 없는 컬럼만 `ALTER TABLE ADD COLUMN`으로 추가하고 기존 행은 보존한다.
+- 테스트: `tests/test_live_fill_costs.py`.
+
 - **페이퍼 트레이딩 인프라 추가** (`python run.py live`): 미국 주식 전략을 장 마감 후 평가하고
   Alpaca 페이퍼 계정으로만 주문한다. `live.db`에 신호·주문·개별 체결과 슬리피지를 기록하며,
   일일 요약은 콘솔과 `logs/live/`에 남긴다. `--dry-run`은 신호만 저장한다.
