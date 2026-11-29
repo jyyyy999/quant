@@ -19,7 +19,7 @@
   리서치 매트릭스 최상위 키 `execution` (기본 close, 생략 시 설정 지문 불변). next_open 실행은 `results.db` source에 `+next_open`.
 - 기존 연구 결과(`research/hypotheses/h1_result.md`)는 다시 돌리지 않았다. next_open 평가는 새 가설로 사전 등록 후 진행한다.
 - 테스트: `tests/test_engine_next_open.py`(손계산: 진입·부분 축소·전량 청산·리밸런싱·비용 시점, 복리 결합, 기본값 동일성,
-  research/portfolio/CLI/matrix 전달), `tests/test_lookahead.py`(next_open 케이스), `tests/test_public_api.py` 갱신.
+  research/portfolio/CLI/matrix 전달), `tests/test_lookahead_next_open.py`(next_open 룩어헤드), `tests/test_public_api.py` 갱신.
 
 ### 라이브 저널: 체결 비용을 밤사이 갭과 실제 체결 슬리피지로 분리
 - `fills`에 `reference_open`(체결일의 실제 비수정 시가), `gap_bps`(신호 종가 → 체결일 시가),
