@@ -10,6 +10,8 @@
       --allocation risk_parity --rebalance monthly
   python run.py ml --source binance --symbol BTCUSDT --strategy ml_lgbm --param label=triple_barrier
   python run.py research --config research/configs/example.yaml --jobs 4
+  python run.py portfolio --source yfinance --portfolio research/hypotheses/h1_etf_trend.yaml
+  python run.py live --portfolio research/hypotheses/h1_etf_trend.yaml --dry-run --as-of 2026-11-27
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import argparse
 import sys
 import warnings
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +35,7 @@ from quant.portfolio import (
     portfolio_fee_sensitivity,
     run_portfolio,
 )
+from quant.portfolio_config import PortfolioSpec, load_portfolio_spec, run_spec
 from quant.report import REPORT_DIR, build_report
 from quant.research import (
     best_params,
@@ -417,20 +421,72 @@ def parse_strategy_params(items: list[str] | None, names: list[str]) -> dict[str
     return out
 
 
+# --portfolio YAML이 정하는 portfolio 인자: (인자 이름, CLI 기본값, 설정 값을 꺼내는 함수).
+# 기본값이 None인 인자는 명시 여부를 정확히 안다. --leverage/--interval은 다른 명령과 공유하는 기본값이라
+# 기본값과 다른 값만 충돌로 본다.
+_SPEC_ARGS = (
+    ("allocation", None, lambda spec: spec.allocation),
+    ("rebalance", None, lambda spec: spec.rebalance),
+    ("vol_window", None, lambda spec: spec.vol_window),
+    ("execution", None, lambda spec: spec.execution),
+    ("leverage", 1.0, lambda spec: spec.max_leverage),
+    ("interval", "1d", lambda spec: spec.interval),
+)
+_PORTFOLIO_DEFAULTS = {"allocation": "equal", "rebalance": "monthly", "vol_window": 60}
+_SPEC_ONLY_ARGS = ("strategies", "param", "symbols", "fee_bps", "slippage_bps", "holding_cost", "holding_side")
+
+
+def apply_portfolio_spec(args: argparse.Namespace) -> PortfolioSpec:
+    """--portfolio YAML을 읽어 args를 그 설정으로 채운다 (라이브와 같은 설정 파일).
+
+    YAML이 정하는 값을 CLI로 다르게 주면 두 설정이 어긋나므로 SystemExit.
+    기간(--start/--end)과 데이터 소스만 CLI로 정한다.
+    """
+    try:
+        spec = load_portfolio_spec(args.portfolio)
+    except (OSError, ValueError, KeyError) as e:
+        raise SystemExit(f"--portfolio: {e}") from e
+    given = [f"--{name.replace('_', '-')}" for name in _SPEC_ONLY_ARGS if getattr(args, name) is not None]
+    for name, default, value in _SPEC_ARGS:
+        current = getattr(args, name)
+        if current != default and current != value(spec):
+            given.append(f"--{name.replace('_', '-')}")
+        setattr(args, name, value(spec))
+    if given:
+        raise SystemExit(f"--portfolio는 {', '.join(given)}와 함께 쓸 수 없습니다 (설정 파일 값을 사용)")
+    args.symbols = ",".join(spec.symbols)
+    args.strategies = ",".join(name for name, _ in spec.strategies)
+    args.asset_class = spec.market
+    if market_of(args) != spec.market:
+        raise SystemExit(f"--portfolio 설정은 {spec.market} 시장입니다 (--source {args.source} 불가)")
+    return spec
+
+
 def cmd_portfolio(args: argparse.Namespace) -> Path:
+    spec = apply_portfolio_spec(args) if args.portfolio else None
+    for name, default in _PORTFOLIO_DEFAULTS.items():
+        if getattr(args, name) is None:
+            setattr(args, name, default)
+    if not args.strategies:
+        raise SystemExit("--strategies 또는 --portfolio가 필요합니다")
     names = [n.strip() for n in args.strategies.split(",") if n.strip()]
     unknown = [n for n in names if n not in REGISTRY]
     if unknown or not names:
         raise SystemExit(f"알 수 없는 전략 {unknown}. 사용 가능: {', '.join(list_strategies())}")
     data, label, opens = load_panel(args)
-    cfg = make_config(args, data)
-    params = parse_strategy_params(args.param, names)
     try:
-        strategies = [get_strategy(n, **params[n]) for n in names]
         with warnings.catch_warnings():  # 같은 내용을 아래에서 [경고]로 직접 출력한다
             warnings.simplefilter("ignore", CloseOnlyWarning)
-            pr = run_portfolio(data, strategies, cfg, args.allocation, args.rebalance, args.vol_window,
-                               opens=opens)
+            if spec is not None:  # 라이브(run.py live --portfolio)와 같은 계산 경로
+                cfg = spec.backtest_config(data.index)
+                strategies = spec.build_strategies()
+                pr = run_spec(spec, {}, closes=data, opens=opens)
+            else:
+                cfg = make_config(args, data)
+                params = parse_strategy_params(args.param, names)
+                strategies = [get_strategy(n, **params[n]) for n in names]
+                pr = run_portfolio(data, strategies, cfg, args.allocation, args.rebalance, args.vol_window,
+                                   opens=opens)
     except (ValueError, KeyError) as e:
         raise SystemExit(str(e)) from e
     bench = buy_and_hold(data, cfg)
@@ -579,11 +635,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--out", help="리포트 경로 (기본: reports/...)")
 
     # 체결 시점은 엔진을 직접 쓰는 backtest/optimize/walkforward/portfolio 에만 연결한다 (ml은 종가 체결 고정)
-    exe = argparse.ArgumentParser(add_help=False)
-    e = exe.add_argument_group("체결")
-    e.add_argument("--execution", choices=list(EXECUTIONS), default="close",
-                   help="close: 바 t 종가 신호를 바 t 종가에 체결 (기본) / next_open: 바 t+1 시가에 체결 "
-                        "(장 마감 후 신호 → 다음 날 시초가 체결하는 라이브 운용과 같은 가정)")
+    def execution_parent(default: str | None) -> argparse.ArgumentParser:
+        parent = argparse.ArgumentParser(add_help=False)
+        parent.add_argument_group("체결").add_argument(
+            "--execution", choices=list(EXECUTIONS), default=default,
+            help="close: 바 t 종가 신호를 바 t 종가에 체결 (기본) / next_open: 바 t+1 시가에 체결 "
+                 "(장 마감 후 신호 → 다음 날 시초가 체결하는 라이브 운용과 같은 가정)")
+        return parent
+
+    exe = execution_parent("close")
+    # portfolio는 None: --portfolio와 충돌하는 명시값을 구분한다 (make_config/load_panel은 None을 close로 해석)
+    exe_pf = execution_parent(None)
 
     single = argparse.ArgumentParser(add_help=False)  # 단일 전략 서브커맨드 전용 인자
     t = single.add_argument_group("전략")
@@ -603,20 +665,34 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("backtest", parents=[common, single, fund, exe], help="단일 파라미터 백테스트")
     opt = sub.add_parser("optimize", parents=[common, single, fund, exe], help="그리드 서치 (인샘플)")
     wfp = sub.add_parser("walkforward", parents=[common, single, fund, exe], help="워크포워드 검증")
-    pf = sub.add_parser("portfolio", parents=[common, exe], help="여러 종목 × 여러 전략 포트폴리오 백테스트")
+    pf = sub.add_parser("portfolio", parents=[common, exe_pf], help="여러 종목 × 여러 전략 포트폴리오 백테스트")
     pg = pf.add_argument_group("포트폴리오")
-    pg.add_argument("--strategies", required=True,
+    pg.add_argument("--strategies",
                     help="콤마 구분 전략 이름 (단일 종목 전략은 종목마다 sleeve 생성). 예: sma_cross,ts_momentum")
+    pg.add_argument("--portfolio", help="포트폴리오 설정 YAML (live --portfolio와 같은 파일). 종목·전략·"
+                                        "배분·리밸런싱·체결·비용을 이 파일에서 읽는다. "
+                                        "예: research/hypotheses/h1_etf_trend.yaml")
     pg.add_argument("--param", action="append",
                     help="전략별 파라미터 '전략.키=값' (반복 가능). 예: sma_cross.fast=20")
-    pg.add_argument("--allocation", choices=list(ALLOCATIONS), default="equal",
-                    help="sleeve 자본 배분: equal(균등) / inv_vol(역변동성) / risk_parity(위험기여 동일)")
-    pg.add_argument("--rebalance", choices=list(REBALANCES), default="monthly", help="배분 갱신 주기")
-    pg.add_argument("--vol-window", type=int, default=60, help="inv_vol/risk_parity 변동성 추정 창 (바)")
+    pg.add_argument("--allocation", choices=list(ALLOCATIONS), default=None,
+                    help="sleeve 자본 배분: equal(균등, 기본) / inv_vol(역변동성) / risk_parity(위험기여 동일)")
+    pg.add_argument("--rebalance", choices=list(REBALANCES), default=None, help="배분 갱신 주기 (기본 monthly)")
+    pg.add_argument("--vol-window", type=int, default=None,
+                    help="inv_vol/risk_parity 변동성 추정 창 (바, 기본 60)")
     sub.add_parser("ml", parents=[common, single], help="ML 전략 워크포워드 재학습 + 피처 중요도/IS·OOS 리포트")
-    live = sub.add_parser("live", parents=[single], help="미국 주식 장 마감 후 Alpaca 페이퍼 트레이딩")
-    live.add_argument("--symbols", required=True, help="콤마 구분 미국 주식·ETF 티커 (예: SPY,QQQ)")
+    live = sub.add_parser("live", help="미국 주식 장 마감 후 Alpaca 페이퍼 트레이딩")
+    lg = live.add_argument_group("신호 (--strategy + --symbols 또는 --portfolio 중 하나)")
+    lg.add_argument("--strategy", choices=list_strategies())
+    lg.add_argument("--param", action="append", help="전략 파라미터 key=value (반복 가능, --strategy 전용)")
+    lg.add_argument("--symbols", help="콤마 구분 미국 주식·ETF 티커 (예: SPY,QQQ, --strategy 전용)")
+    lg.add_argument("--portfolio", help="포트폴리오 설정 YAML (portfolio --portfolio 백테스트와 같은 파일). "
+                                        "목표 비중은 백테스트와 같은 계산의 마지막 바, 다음 세션 시가 체결")
     live.add_argument("--dry-run", action="store_true", help="주문 없이 신호만 기록")
+    live.add_argument("--as-of", type=parse_as_of, metavar="YYYY-MM-DD",
+                      help="과거 마감 세션 기준으로 신호 계산 (--dry-run 전용)")
+    live.add_argument("--fractional", action=argparse.BooleanOptionalAction, default=None,
+                      help="목표 비중 → 주식 수 변환에 소수점 주식 사용 (롱만). 생략 시 --portfolio는 YAML의 "
+                           "live.fractional, --strategy는 정수 주식")
     for sp in (opt, wfp):
         sp.add_argument("--grid", action="append", help="key=v1,v2,... (반복 가능). 생략 시 전략 기본 그리드")
         sp.add_argument("--constraint", help="파라미터 제약식, 예: 'fast < slow' (생략 시 전략 기본값)")
@@ -643,6 +719,38 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def parse_as_of(value: str) -> date:
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"YYYY-MM-DD 형식이 아닙니다: {value}") from None
+
+
+def cmd_live(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    from quant.live.broker import AlpacaPaperBroker, BrokerError
+    from quant.live.runner import run_portfolio_session, run_session
+
+    if (args.strategy is None) == (args.portfolio is None):
+        parser.error("live: --strategy 또는 --portfolio 중 하나만 지정하세요")
+    if args.portfolio and (args.symbols or args.param):
+        parser.error("live: --portfolio는 --symbols/--param과 함께 쓸 수 없습니다 (설정 파일 값을 사용)")
+    if args.strategy and not args.symbols:
+        parser.error("live: --strategy에는 --symbols가 필요합니다")
+    if args.as_of is not None and not args.dry_run:
+        parser.error("live: --as-of는 --dry-run에서만 쓸 수 있습니다")
+    extra = {key: value for key, value in (("as_of", args.as_of), ("fractional", args.fractional))
+             if value is not None}
+    try:
+        if args.portfolio:
+            spec = load_portfolio_spec(args.portfolio)
+            run_portfolio_session(spec, AlpacaPaperBroker(), dry_run=args.dry_run, **extra)
+        else:
+            strategy = get_strategy(args.strategy, **parse_params(args.param, args.strategy))
+            run_session(strategy, args.symbols.split(","), AlpacaPaperBroker(), dry_run=args.dry_run, **extra)
+    except (BrokerError, ValueError, OSError) as exc:
+        parser.exit(1, f"{exc}\n")
+
+
 def main(argv: list[str] | None = None) -> Path | None:
     try:  # Windows 콘솔(cp949)에서 출력 불가 문자로 죽지 않도록
         sys.stdout.reconfigure(errors="replace")
@@ -651,15 +759,7 @@ def main(argv: list[str] | None = None) -> Path | None:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "live":
-        from quant.live.broker import AlpacaPaperBroker, BrokerError
-        from quant.live.runner import run_session
-
-        try:
-            strategy = get_strategy(args.strategy, **parse_params(args.param, args.strategy))
-            run_session(strategy, args.symbols.split(","), AlpacaPaperBroker(), dry_run=args.dry_run)
-        except (BrokerError, ValueError) as exc:
-            parser.exit(1, f"{exc}\n")
-        return None
+        return cmd_live(parser, args)
     if args.command == "history":
         return cmd_history(args)
     if args.command == "research":
