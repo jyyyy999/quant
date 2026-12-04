@@ -125,16 +125,16 @@ def test_live_targets_match_backtest_on_same_date(tmp_path, monkeypatch, broker,
     spec = load_portfolio_spec(H1_YAML)
     frames = h1_frames(spec.symbols)
 
-    # 백테스트: h1_etf_trend.md §5 스크립트와 같은 호출을 직접 구성 (체결만 next_open, 시가 패널 전달)
+    # 백테스트: h1_etf_trend.md §5 스크립트와 같은 호출 (종가 체결 규칙, 시가 없음). 목표 비중 규칙은 execution과
+    # 무관하다 — next_open은 이 비중의 체결 시점에만 적용된다 (tests/test_live_allocation_rule.py).
     closes = pd.DataFrame({s: frames[s]["close"] for s in spec.symbols}).sort_index()
-    opens = pd.DataFrame({s: frames[s]["open"] for s in spec.symbols}).reindex(closes.index)
     closes.attrs.update(market="stock", periods_per_year=252.0)
     cfg = BacktestConfig(fee_bps=1.0, slippage_bps=2.0, holding_cost_annual=0.01, holding_cost_side="short",
-                         max_leverage=1.0, periods_per_year=252.0, market="stock", execution="next_open")
+                         max_leverage=1.0, periods_per_year=252.0, market="stock")
     strat = get_strategy("ts_momentum", lookback=252, target_vol=0.10, max_leverage=1.0, vol_window=30,
                          allow_short=False)
-    backtest = run_portfolio(closes, [strat], cfg, allocation="inv_vol", rebalance="monthly", vol_window=60,
-                             opens=opens).result.targets
+    backtest = run_portfolio(closes, [strat], cfg, allocation="inv_vol", rebalance="monthly",
+                             vol_window=60).result.targets
     # 같은 YAML을 읽은 백테스트 경로(run.py portfolio --portfolio)도 같은 비중
     pd.testing.assert_frame_equal(target_weights(spec, frames), backtest)
 

@@ -6,6 +6,8 @@
 # 체결(execution)만 사전 등록과 다르다: 사전 등록 평가(h1_result.md)는 종가 체결(close)이었고,
 # 여기서는 라이브 운용(장 마감 후 신호 → 다음 날 시가 체결)과 맞추려고 next_open을 쓴다.
 # next_open 성과는 h1_result.md의 판정 결과가 아니다 (새로 평가하려면 새 가설로 등록한다).
+# 목표 비중(신호·inv_vol 배분·드리프트)은 execution과 무관하게 §5와 같은 종가 기준으로 계산하고,
+# next_open은 그 비중의 체결 시점에만 적용한다 (quant/portfolio_config.py docstring).
 name: h1_etf_trend
 market: stock
 interval: 1d

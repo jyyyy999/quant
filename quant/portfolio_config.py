@@ -19,8 +19,11 @@
     live:
       fractional: false          # 목표 비중 → 주식 수 변환 시 소수점 주식 사용 여부
 
-목표 비중은 `target_weights()` 하나로만 계산한다: 종목별 OHLCV → 종가·시가 패널 → `run_portfolio` →
-`result.targets` (바 t 종가까지의 정보로 정한, 바 t+1 시가에 체결될 비중). 라이브는 마지막 행만 쓴다.
+목표 비중은 `target_weights()` 하나로만 계산한다: 종목별 OHLCV → 종가 패널 → `run_portfolio`(종가 체결 규칙)
+→ `result.targets` (바 t 종가까지의 정보로 정한 비중). 라이브는 마지막 행만 쓴다.
+
+목표 비중 규칙과 체결 시점은 분리된다: `run_portfolio`가 배분(σ·드리프트)을 execution과 무관하게 종가 체결 기준
+sleeve 수익률로 정하고(h1_etf_trend.md §5와 같은 규칙), next_open은 그 비중을 다음 바 시가에 체결하는 평가에만 쓴다.
 """
 
 from __future__ import annotations
@@ -158,7 +161,7 @@ def run_spec(spec: PortfolioSpec, frames: dict[str, pd.DataFrame],
 
 
 def target_weights(spec: PortfolioSpec, frames: dict[str, pd.DataFrame]) -> pd.DataFrame:
-    """바별 포트폴리오 목표 비중 (shift 전). 행 t는 바 t 종가까지의 정보만 쓴다."""
+    """바별 포트폴리오 목표 비중 (shift 전). 행 t는 바 t 종가까지의 정보만 쓴다. 체결 시점(execution)과 무관."""
     return run_spec(spec, frames).result.targets
 
 
