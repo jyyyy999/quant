@@ -55,6 +55,28 @@ CLI는 한 번 실행한 뒤 종료합니다. 매일 실행하려면 저장소�
 일일 요약은 콘솔과 미국 동부 거래일 기준 `logs/live/YYYY-MM-DD.log`에만 남깁니다.
 일일 손익은 계좌의 `equity - last_equity`입니다. `--dry-run`은 거래 달력과 시세로 신호만 계산해 저장합니다.
 
+### 포트폴리오 설정 파일로 실행 (백테스트와 같은 설정)
+
+```bash
+python run.py portfolio --source yfinance --portfolio research/hypotheses/h1_etf_trend.yaml   # 백테스트
+python run.py live --portfolio research/hypotheses/h1_etf_trend.yaml --dry-run                 # 오늘 마감 세션
+python run.py live --portfolio research/hypotheses/h1_etf_trend.yaml --dry-run --as-of 2026-11-27
+```
+
+포트폴리오 YAML(형식은 `quant/portfolio_config.py` docstring)에 유니버스, 전략·파라미터, 배분(`allocation`),
+리밸런싱 주기, 체결(`execution`), 비용을 적습니다. 백테스트와 live가 같은 함수(`portfolio_config.target_weights`)로
+목표 비중을 계산하며, live는 신호 세션까지의 완료된 일봉으로 계산한 마지막 행을 씁니다. live 주문은 장 마감 후
+넣어 다음 세션 시가에 체결되므로 YAML의 `execution`은 `next_open`이어야 합니다. `portfolio --portfolio`에
+YAML이 정하는 값(`--strategies`, `--allocation`, 비용 등)을 다르게 주면 오류입니다. 기간(`--start/--end`)만 CLI로 정합니다.
+
+- `--as-of YYYY-MM-DD`: 과거의 마감된 세션 기준으로 신호를 계산합니다. `--dry-run`에서만 허용합니다.
+- `--fractional / --no-fractional`: 목표 비중을 주식 수로 바꿀 때 소수점 주식(소수 6자리, 롱만)을 씁니다.
+  생략하면 YAML의 `live.fractional`(기본 false, 정수 주식)을 따릅니다. $1 미만 소수점 주문은 생략합니다.
+- 배당: Alpaca 페이퍼 계좌는 현금 배당을 지급하지 않지만 백테스트는 배당 수정 종가를 씁니다. 그래서 주문 실행마다
+  `position_snapshots`에 세션 마감 후 보유 수량을 저장하고, 최근 14일 안의 배당락일(yfinance)마다
+  `expected_dividends`에 받았어야 할 배당(배당락 전 세션 스냅샷 + 그 사이 체결 수량 × 주당 배당)을 기록합니다.
+  일일 요약의 `expected_dividends_total`과 `equity_with_dividends`(= equity + 누적 배당 예상분)를 백테스트와 비교하세요.
+
 ## 구조
 
 ```

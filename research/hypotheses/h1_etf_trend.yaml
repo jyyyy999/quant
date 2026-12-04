@@ -1,0 +1,26 @@
+# H1 미국 멀티에셋 ETF 추세추종 포트폴리오 — 실행 설정.
+# h1_etf_trend.md §3 "고정 설정"을 그대로 옮겼다. 백테스트와 페이퍼 라이브가 이 파일 하나를 같이 쓴다:
+#   python run.py portfolio --source yfinance --portfolio research/hypotheses/h1_etf_trend.yaml
+#   python run.py live --portfolio research/hypotheses/h1_etf_trend.yaml --dry-run
+#
+# 체결(execution)만 사전 등록과 다르다: 사전 등록 평가(h1_result.md)는 종가 체결(close)이었고,
+# 여기서는 라이브 운용(장 마감 후 신호 → 다음 날 시가 체결)과 맞추려고 next_open을 쓴다.
+# next_open 성과는 h1_result.md의 판정 결과가 아니다 (새로 평가하려면 새 가설로 등록한다).
+name: h1_etf_trend
+market: stock
+interval: 1d
+# research/universes/us_etf.yaml 21종 전체 (종목 선별 없음)
+universe: [SPY, QQQ, IWM, EFA, EEM, TLT, IEF, GLD, DBC, VNQ,
+           XLK, XLF, XLE, XLV, XLI, XLY, XLP, XLU, XLB, XLRE, XLC]
+strategies:
+  - name: ts_momentum
+    params: {lookback: 252, target_vol: 0.10, max_leverage: 1.0, vol_window: 30, allow_short: false}
+allocation: inv_vol
+rebalance: monthly
+vol_window: 60
+execution: next_open
+max_leverage: 1.0
+# 비용 1배: 편도 fee 1bps + slippage 2bps, 숏 대차 연 1% (롱 온리라 미발생)
+costs: {fee_bps: 1.0, slippage_bps: 2.0, holding_cost_annual: 0.01, holding_cost_side: short}
+live:
+  fractional: false

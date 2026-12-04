@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### 라이브 러너: 포트폴리오 설정 파일 실행 (`live --portfolio`)
+- 새 모듈 `quant/portfolio_config.py`: 포트폴리오 YAML 로더(`load_portfolio_spec`, 모르는 키·잘못된 값은 `ValueError`)와
+  백테스트·라이브 공용 목표 비중 계산(`target_weights` = `run_portfolio(...).result.targets`, next_open이면 시가 패널 포함).
+- `research/hypotheses/h1_etf_trend.yaml`: H1 §3 고정 설정(us_etf 21종, ts_momentum 252/0.10/1.0/30, inv_vol·monthly·창 60,
+  비용 1배)을 옮겼다. 체결은 라이브와 맞춰 `next_open` (사전 등록 평가는 close였으므로 h1_result.md의 판정과는 별개).
+- `run.py live --portfolio FILE`: 백테스트 목표 비중의 마지막 행으로 주문 (`quant.live.runner.run_portfolio_session`).
+  YAML `execution`이 `next_open`이 아니면 거부. `--as-of YYYY-MM-DD`(dry-run 전용, 과거 마감 세션),
+  `--fractional/--no-fractional`(기본 YAML `live.fractional`, `--strategy` 모드는 정수 주식) 추가.
+- `run.py portfolio --portfolio FILE`: 같은 YAML로 백테스트. YAML이 정하는 값을 CLI로 다르게 주면 오류.
+  이를 위해 portfolio의 `--allocation/--rebalance/--vol-window/--execution` 파서 기본값이 None이 되고
+  실행 시 기존 기본값(equal/monthly/60/close)으로 채운다 (동작 동일).
+- `live.db`: `position_snapshots`(세션별 보유 수량), `expected_dividends`(배당락일별 받았어야 할 배당) 테이블 추가.
+  페이퍼 계좌는 배당을 지급하지 않으므로 백테스트(배당 수정 종가)와 비교용으로만 기록한다. 기존 DB에는 처음 열 때 생성.
+- `--strategy` 모드도 주문 실행 시 `position_snapshots`를 기록한다 (주문 동작은 그대로).
+- 테스트: `tests/test_live_portfolio.py` (같은 날짜의 백테스트 목표 비중 = live 목표 비중, as-of 규칙, 소수점 주식,
+  배당 예상분, CLI).
+
 ### ⚠️ 공개 API 변경 (리뷰 필수): 백테스트 체결 시점 옵션 `execution`
 - **`BacktestConfig.execution: "close" | "next_open"`** 필드 추가 (마지막 필드, 기본 `"close"`). 잘못된 값은 `ValueError`.
   `engine.EXECUTIONS = ("close", "next_open")`를 `__all__`에 추가.
