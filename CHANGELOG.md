@@ -2,16 +2,23 @@
 
 ## Unreleased
 
-### 버그 수정: 포트폴리오 YAML의 next_open이 목표 비중(배분)까지 바꾸던 문제
+### 버그 수정: `run_portfolio(execution="next_open")`이 목표 비중(배분)까지 바꾸던 문제
 - 증상: `live --portfolio research/hypotheses/h1_etf_trend.yaml`의 2026-12-03 목표 비중 합계가 4.91%로,
-  h1_etf_trend.md §5 경로(29.95%)와 달랐다. 이중 스케일링이 아니라, `execution: next_open`을 `run_portfolio`에 그대로
-  넘겨 inv_vol 배분용 sleeve 수익률이 시가 체결 기준이 된 것이 원인이다. 최근 청산한 sleeve는 60바 창에 밤사이 갭
-  수익률 몇 개만 남아 σ≈0이 되고, 1/σ 배분이 신호 0인 sleeve(IEF 83%)로 쏠려 자본이 현금으로 남았다.
-- 수정(`quant/portfolio_config.py`): 목표 비중은 execution과 무관하게 §5와 같은 종가 체결 기준 배분으로 계산하고,
-  next_open은 그 비중을 다음 바 시가에 체결하는 평가(`run_spec`의 엔진 결과)에만 쓴다. live와 `portfolio --portfolio`
-  모두 해당. `quant/portfolio.py`·engine은 바꾸지 않았다.
-- 회귀 테스트: `tests/test_live_allocation_rule.py` (수정 전 코드에서 실패 확인, 실데이터 network 테스트 포함).
-  `tests/test_live_portfolio.py`의 일치 테스트는 기준값을 next_open `run_portfolio`(같은 버그 공유)에서 §5 경로로 바로잡았다.
+  h1_etf_trend.md §5 경로(29.95%)와 달랐다. 이중 스케일링이 아니라 `quant/portfolio.py`의 `run_portfolio`가
+  next_open이면 inv_vol/risk_parity의 σ·공분산과 sleeve 드리프트를 *시가 체결 기준* sleeve 수익률로 계산한 것이 원인이다.
+  최근 청산한 sleeve는 추정 창에 밤사이 갭 수익률 몇 개만 남아 σ≈0 → 1/σ 배분이 신호 0인 sleeve(IEF 83%)로 쏠려
+  자본이 현금으로 남았다. YAML 경로뿐 아니라 `run.py portfolio --strategies ... --execution next_open`도 같은 문제였다.
+- 수정(`quant/portfolio.py`): 배분용 sleeve 수익률(σ·공분산, 드리프트, 리밸런싱 비중)은 execution과 무관하게 항상
+  종가 체결 기준으로 계산하고, execution/opens는 최종 합산 목표 비중을 `run_backtest`로 평가할 때만 쓴다.
+  → next_open의 `targets`/`shares`/`sleeve_returns`/`rebalance_dates`는 같은 입력의 close 결과와 같다.
+  **execution="close" 결과는 비트 단위로 동일** (배분 3종 × 리밸런싱 3종 × 전략 조합 2종 = 18개 조합 확인).
+  `portfolio_fee_sensitivity(opens=)`는 그대로이며 next_open 결과와 일치한다. 내부 함수 `_sleeve_gross_returns`의
+  `opens` 인자는 제거(비공개).
+- `quant/portfolio_config.py`는 다시 `run_portfolio`를 그대로 호출한다 (`target_weights` 결과는 동일).
+- 실데이터 H1 2026-12-03 총노출: §5 / live / CLI next_open 모두 29.953% (수정 전 next_open 4.910%).
+- 회귀 테스트: `tests/test_portfolio_next_open_allocation.py`(직접 run_portfolio next_open, 청산 직후 flat sleeve,
+  inv_vol·risk_parity, fee sensitivity 일관성), `tests/test_live_allocation_rule.py`(§5 규칙 일치, 실데이터 network).
+  둘 다 main 코드에서 실패함을 확인. `tests/test_live_portfolio.py`의 일치 테스트는 기준값을 §5 경로로 바로잡았다.
 
 ### 라이브 러너: 포트폴리오 설정 파일 실행 (`live --portfolio`)
 - 새 모듈 `quant/portfolio_config.py`: 포트폴리오 YAML 로더(`load_portfolio_spec`, 모르는 키·잘못된 값은 `ValueError`)와

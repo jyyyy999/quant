@@ -22,20 +22,14 @@
 목표 비중은 `target_weights()` 하나로만 계산한다: 종목별 OHLCV → 종가 패널 → `run_portfolio`(종가 체결 규칙)
 → `result.targets` (바 t 종가까지의 정보로 정한 비중). 라이브는 마지막 행만 쓴다.
 
-목표 비중 규칙과 체결 시점은 분리한다
----------------------------------------
-`execution`은 정해진 목표 비중을 *언제 체결하느냐*만 바꾼다. 배분(inv_vol/risk_parity의 σ·공분산, sleeve 드리프트)은
-`execution`과 무관하게 항상 종가 체결 기준 sleeve 수익률로 계산한다 (h1_etf_trend.md §5 스크립트와 같은 규칙).
-`run_portfolio`에 next_open을 그대로 주면 sleeve 수익률이 시가 체결 기준이 되어, 최근 청산한 sleeve는 창 안에
-밤사이 갭 수익률 몇 개만 남아 σ가 거의 0 → 1/σ 배분이 그 (현금) sleeve로 쏠려 총노출이 급감한다
-(실데이터 2026-12-03: §5 규칙 29.95% vs next_open 배분 4.91%, IEF sleeve가 신호 0인데 자본 83%).
-그래서 next_open이면 종가 규칙으로 정한 목표 비중을 엔진에 시가 체결로 넣어 평가한다 (`run_spec`).
+목표 비중 규칙과 체결 시점은 분리된다: `run_portfolio`가 배분(σ·드리프트)을 execution과 무관하게 종가 체결 기준
+sleeve 수익률로 정하고(h1_etf_trend.md §5와 같은 규칙), next_open은 그 비중을 다음 바 시가에 체결하는 평가에만 쓴다.
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +37,7 @@ import pandas as pd
 import yaml
 
 from .data import closes_panel
-from .engine import EXECUTIONS, BacktestConfig, infer_periods_per_year, run_backtest
+from .engine import EXECUTIONS, BacktestConfig, infer_periods_per_year
 from .portfolio import ALLOCATIONS, REBALANCES, PortfolioResult, book_config, run_portfolio
 from .strategies import Strategy, get_strategy
 
@@ -156,32 +150,19 @@ def panels(spec: PortfolioSpec, frames: dict[str, pd.DataFrame]) -> tuple[pd.Dat
     return closes, opens
 
 
-def _signal_portfolio(spec: PortfolioSpec, closes: pd.DataFrame) -> PortfolioResult:
-    """목표 비중 규칙: execution과 무관하게 종가 체결 기준 sleeve 수익률로 배분한다 (모듈 docstring)."""
-    cfg = replace(spec.backtest_config(closes.index), execution="close")
-    return run_portfolio(closes, spec.build_strategies(), cfg, spec.allocation, spec.rebalance, spec.vol_window)
-
-
 def run_spec(spec: PortfolioSpec, frames: dict[str, pd.DataFrame],
              closes: pd.DataFrame | None = None, opens: pd.DataFrame | None = None) -> PortfolioResult:
-    """설정 그대로 포트폴리오 백테스트 (비용 반영). 패널을 이미 만들었으면 closes/opens로 넘긴다.
-
-    목표 비중은 `target_weights`와 같고, `result`는 그 비중을 spec.execution 시점에 체결한 엔진 결과다.
-    shares / sleeve_returns / rebalance_dates는 목표 비중을 정한 종가 규칙 기준이다.
-    """
+    """설정 그대로 포트폴리오 백테스트 (비용 반영). 패널을 이미 만들었으면 closes/opens로 넘긴다."""
     if closes is None:
         closes, opens = panels(spec, frames)
-    signal = _signal_portfolio(spec, closes)
-    if spec.execution == "close":
-        return signal
-    cfg = replace(signal.result.config, execution=spec.execution)  # book_config 레버리지 상한 유지
-    return replace(signal, result=run_backtest(closes, signal.result.targets, cfg, opens=opens))
+    cfg = spec.backtest_config(closes.index)
+    return run_portfolio(closes, spec.build_strategies(), cfg, spec.allocation, spec.rebalance, spec.vol_window,
+                         opens=opens)
 
 
 def target_weights(spec: PortfolioSpec, frames: dict[str, pd.DataFrame]) -> pd.DataFrame:
     """바별 포트폴리오 목표 비중 (shift 전). 행 t는 바 t 종가까지의 정보만 쓴다. 체결 시점(execution)과 무관."""
-    closes, _ = panels(spec, frames)
-    return _signal_portfolio(spec, closes).result.targets
+    return run_spec(spec, frames).result.targets
 
 
 def leverage_cap(spec: PortfolioSpec) -> float:

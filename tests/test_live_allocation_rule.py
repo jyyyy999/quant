@@ -1,9 +1,10 @@
 """회귀: 포트폴리오 YAML의 목표 비중 규칙은 execution과 무관하게 h1_etf_trend.md §5(종가 체결 기준 배분)와 같다.
 
-버그(2026-12-03 서버): `execution: next_open`을 run_portfolio에 그대로 넘기면 inv_vol 배분용 sleeve 수익률이 시가
-체결 기준이 된다. 최근 청산한 sleeve는 60바 창 안에 밤사이 갭 수익률 몇 개만 남아 σ≈0 → 1/σ 배분이 신호 0인 sleeve로
-쏠려(IEF 83%) live 총노출이 4.9%로 떨어졌다 (같은 날 §5 규칙 29.95%). 이전 일치 테스트는 기준값도 next_open
-run_portfolio로 만들어 두 경로가 같은 잘못된 규칙을 공유했기 때문에 통과했다.
+버그(2026-12-03 서버): main의 run_portfolio는 `execution: next_open`이면 inv_vol 배분용 sleeve 수익률도 시가
+체결 기준으로 계산했다 (이 PR에서 run_portfolio 자체를 수정). 최근 청산한 sleeve는 60바 창 안에 밤사이 갭
+수익률 몇 개만 남아 σ≈0 → 1/σ 배분이 신호 0인 sleeve로 쏠려(IEF 83%) live 총노출이 4.9%로 떨어졌다
+(같은 날 §5 규칙 29.95%). 이전 일치 테스트는 기준값도 next_open run_portfolio로 만들어 두 경로가 같은 잘못된
+규칙을 공유했기 때문에 통과했다.
 """
 
 from __future__ import annotations
@@ -55,12 +56,13 @@ def test_targets_follow_section5_rule_not_next_open_allocation(h1):
     expected = section5_targets(closes)
     pd.testing.assert_frame_equal(target_weights(spec, frames), expected)
 
-    # 이 데이터에서 예전 방식(next_open 배분)은 실제로 다른 비중을 낸다 → 위 단언이 버그를 잡는다
-    old_cfg = BacktestConfig(**COSTS, max_leverage=1.0, periods_per_year=252.0, market="stock", execution="next_open")
-    old = run_portfolio(closes, [h1_strategy()], old_cfg, allocation="inv_vol", rebalance="monthly", vol_window=60,
-                        opens=opens).result.targets
-    late = expected.index[spec.warmup_bars + 30:]
-    assert not np.allclose(old.loc[late].to_numpy(), expected.loc[late].to_numpy(), atol=1e-6)
+    # 직접 run_portfolio(next_open) 경로(CLI --strategies ... --execution next_open)도 같은 목표 비중이다.
+    # main에서는 이 데이터에서 다른 값을 냈다 (tests/test_portfolio_next_open_allocation.py 참고).
+    next_cfg = BacktestConfig(**COSTS, max_leverage=1.0, periods_per_year=252.0, market="stock",
+                              execution="next_open")
+    direct = run_portfolio(closes, [h1_strategy()], next_cfg, allocation="inv_vol", rebalance="monthly",
+                           vol_window=60, opens=opens).result.targets
+    pd.testing.assert_frame_equal(direct, expected)
 
 
 def test_next_open_only_changes_fill_timing(h1):

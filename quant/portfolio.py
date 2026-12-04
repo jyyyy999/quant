@@ -5,6 +5,8 @@
 → shift(1) 체결, 수수료·슬리피지·보유비용(펀딩/대차), 레버리지 상한은 모두 엔진이 처리한다
    (이 모듈은 비용을 따로 계산하지 않으며 engine.py / metrics.py를 수정하지 않고 import만 한다).
    cfg.execution="next_open"이면 `run_portfolio(opens=시가 패널)`을 함께 넘겨 바 t+1 시가 체결로 계산한다.
+   체결 시점은 최종 합산 목표 비중을 *평가*할 때만 쓴다. 목표 비중 자체(배분 σ·공분산, sleeve 드리프트,
+   리밸런싱 비중)는 execution과 무관하게 항상 종가 체결 기준 sleeve 수익률로 정한다 (아래 '배분 규칙과 체결 시점').
 
 구성
 ----
@@ -18,6 +20,14 @@ sleeve   : (전략, 종목) 한 쌍. 단일 종목 전략은 종목마다 sleeve
 리밸런싱 : daily / weekly / monthly. 달력 구간이 바뀐 첫 바 t의 종가 정보로 배분을 새로 정하고,
            다음 리밸런싱까지는 각 sleeve가 자기 수익률대로 자본이 불어나거나 줄도록 둔다(드리프트).
            판단에 다음 바의 타임스탬프를 쓰지 않는다 (바 t와 t-1의 달력 구간만 비교).
+
+배분 규칙과 체결 시점
+---------------------
+sleeve 수익률을 시가 체결 기준으로 계산하면, 최근 청산한 sleeve는 추정 창 안에 밤사이 갭 수익률 한두 개만 남아
+σ가 0에 가까워진다 → inv_vol/risk_parity가 신호 0인 그 sleeve에 자본 대부분을 배정해 총노출이 급감한다
+(실데이터 H1 2026-12-03: 신호 0인 IEF sleeve 83%, 합산 총노출 4.9% vs 종가 기준 30.0%). 종가 체결 기준이면 같은
+sleeve의 창 수익률은 전부 0이라 σ=0 → 배정 0으로 처리된다. 그래서 목표 비중은 execution과 무관하게 같고
+(execution="close" 결과와 비트 단위 동일), next_open은 그 비중을 다음 바 시가에 체결하는 평가에만 영향을 준다.
 
 룩어헤드
 --------
@@ -72,7 +82,7 @@ class PortfolioResult:
 
     result: BacktestResult          # 합산 목표 비중을 엔진에 넣은 결과 (비용 반영)
     shares: pd.DataFrame            # sleeve별 자본 비중 (바 t 종가 기준, 드리프트 반영). 합 ≤ 1
-    sleeve_returns: pd.DataFrame    # sleeve별 총수익률(비용 전) — 배분/드리프트 계산에 사용
+    sleeve_returns: pd.DataFrame    # sleeve별 총수익률(비용 전, 항상 종가 체결 기준) — 배분/드리프트 계산에 사용
     rebalance_dates: pd.DatetimeIndex  # 배분을 새로 정한 바
     allocation: str
     rebalance: str
@@ -151,14 +161,16 @@ def book_config(cfg: BacktestConfig, strategies: Sequence[Strategy | str]) -> Ba
 
 
 def _sleeve_gross_returns(closes: pd.DataFrame, sleeves: dict[str, tuple[Strategy, pd.DataFrame]],
-                          cfg: BacktestConfig, opens: pd.DataFrame | None = None) -> pd.DataFrame:
-    """sleeve별 총수익률(비용 0). 엔진을 그대로 호출해 shift(1)/레버리지/체결 시점 규칙이 동일하다."""
+                          cfg: BacktestConfig) -> pd.DataFrame:
+    """sleeve별 총수익률(비용 0, cfg의 체결 규칙). 엔진을 그대로 호출해 shift(1)/레버리지 규칙이 동일하다.
+
+    run_portfolio는 항상 execution="close" 설정으로 호출한다 (배분 규칙은 체결 시점과 무관).
+    """
     free = replace(cfg, fee_bps=0.0, slippage_bps=0.0, holding_cost_annual=0.0)
     cols = {}
     for name, (strat, panel) in sleeves.items():
         used = [c for c in panel.columns if (panel[c] != 0).any()] or [panel.columns[0]]
-        res = run_backtest(closes[used], panel[used], effective_config(strat, free),
-                           opens=None if opens is None else opens[used])
+        res = run_backtest(closes[used], panel[used], effective_config(strat, free))
         cols[name] = res.gross_returns
     return pd.DataFrame(cols, index=closes.index)
 
@@ -268,8 +280,9 @@ def run_portfolio(closes: pd.DataFrame, strategies: Sequence[Strategy | str], cf
     rebalance: 'daily' | 'weekly' | 'monthly'
     vol_window: inv_vol / risk_parity 의 변동성·공분산 추정 창 (바 개수, ≥ 2)
     opens    : 시가 패널 (closes와 같은 인덱스/컬럼). cfg.execution="next_open"에 필요하며
-               (없으면 엔진이 ValueError), sleeve 총수익률과 합산 포지션 모두 시가 체결로 계산한다.
-               신호는 여전히 종가 패널만으로 계산한다. execution="close"이면 무시한다.
+               (없으면 ValueError), 최종 합산 목표 비중의 엔진 평가(result)만 시가 체결로 계산한다.
+               배분·드리프트용 sleeve 수익률은 항상 종가 체결 기준이라 목표 비중·shares는 execution과 무관하다
+               (모듈 docstring '배분 규칙과 체결 시점'). execution="close"이면 무시한다.
     """
     if not isinstance(closes, pd.DataFrame) or closes.shape[1] < 1:
         raise ValueError("closes는 열이 하나 이상인 종가 패널 DataFrame이어야 합니다")
@@ -294,7 +307,8 @@ def run_portfolio(closes: pd.DataFrame, strategies: Sequence[Strategy | str], cf
         raise ValueError("execution='next_open' 포트폴리오에는 시가 패널(opens)이 필요합니다")
     else:
         opens = opens.reindex(index=closes.index, columns=closes.columns)
-    rets = _sleeve_gross_returns(closes, sleeves, cfg, opens)
+    # 배분 규칙은 체결 시점과 분리한다: sleeve 수익률은 항상 종가 체결 기준 (opens 없음)
+    rets = _sleeve_gross_returns(closes, sleeves, replace(cfg, execution="close"))
     shares, dates = _shares_and_dates(rets, allocation, rebalance, vol_window)
 
     target = pd.DataFrame(0.0, index=closes.index, columns=closes.columns)
